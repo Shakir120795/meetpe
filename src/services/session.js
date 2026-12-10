@@ -1,8 +1,8 @@
 // Per-customer chat session + cart, persisted in SQLite
 const db = require('../db/init');
 
-function getSession(phone) {
-  const row = db.prepare('SELECT * FROM sessions WHERE phone = ?').get(phone);
+async function getSession(phone) {
+  const row = (await db.get('SELECT * FROM sessions WHERE phone = ?', [phone]));
   if (!row) {
     return { phone, state: 'new', cart: [] };
   }
@@ -13,35 +13,48 @@ function getSession(phone) {
   };
 }
 
-function saveSession(phone, state, cart) {
-  const stmt = db.prepare(`
+async function saveSession(phone, state, cart) {
+  const stmt = { run: (...a) => db.run(`
     INSERT INTO sessions (phone, state, cart_json, updated_at)
     VALUES (?, ?, ?, CURRENT_TIMESTAMP)
     ON CONFLICT(phone) DO UPDATE SET
       state = excluded.state,
       cart_json = excluded.cart_json,
       updated_at = CURRENT_TIMESTAMP
-  `);
-  stmt.run(phone, state, JSON.stringify(cart || []));
+  `, a), get: (...a) => db.get(`
+    INSERT INTO sessions (phone, state, cart_json, updated_at)
+    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(phone) DO UPDATE SET
+      state = excluded.state,
+      cart_json = excluded.cart_json,
+      updated_at = CURRENT_TIMESTAMP
+  `, a), all: (...a) => db.all(`
+    INSERT INTO sessions (phone, state, cart_json, updated_at)
+    VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(phone) DO UPDATE SET
+      state = excluded.state,
+      cart_json = excluded.cart_json,
+      updated_at = CURRENT_TIMESTAMP
+  `, a) };
+  (await stmt.run(phone, state, JSON.stringify(cart || [])));
 }
 
-function clearSession(phone) {
-  db.prepare('DELETE FROM sessions WHERE phone = ?').run(phone);
+async function clearSession(phone) {
+  (await db.run('DELETE FROM sessions WHERE phone = ?', [phone]));
 }
 
-function upsertCustomer(phone, fields = {}) {
-  const existing = db.prepare('SELECT * FROM customers WHERE phone = ?').get(phone);
+async function upsertCustomer(phone, fields = {}) {
+  const existing = (await db.get('SELECT * FROM customers WHERE phone = ?', [phone]));
   if (!existing) {
-    db.prepare('INSERT INTO customers (phone, name, address) VALUES (?, ?, ?)')
-      .run(phone, fields.name || null, fields.address || null);
+    (await db.run('INSERT INTO customers (phone, name, address) VALUES (?, ?, ?)', [phone, fields.name || null, fields.address || null]));
     return;
   }
-  if (fields.name)    db.prepare('UPDATE customers SET name = ? WHERE phone = ?').run(fields.name, phone);
-  if (fields.address) db.prepare('UPDATE customers SET address = ? WHERE phone = ?').run(fields.address, phone);
+  if (fields.name)    (await db.run('UPDATE customers SET name = ? WHERE phone = ?', [fields.name, phone]));
+  if (fields.address) (await db.run('UPDATE customers SET address = ? WHERE phone = ?', [fields.address, phone]));
 }
 
-function getCustomer(phone) {
-  return db.prepare('SELECT * FROM customers WHERE phone = ?').get(phone);
+async function getCustomer(phone) {
+  return (await db.get('SELECT * FROM customers WHERE phone = ?', [phone]));
 }
 
 module.exports = { getSession, saveSession, clearSession, upsertCustomer, getCustomer };

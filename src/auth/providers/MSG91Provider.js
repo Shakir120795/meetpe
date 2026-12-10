@@ -33,33 +33,19 @@ class MSG91Provider extends IAuthProvider {
     }
   }
 
-  // Ensure otp_rate_limits table exists
-  _ensureTable() {
-    if (this._rateLimitTableReady) return;
-    try {
-      const db = require('../../db/init');
-      db.exec(`CREATE TABLE IF NOT EXISTS otp_rate_limits (
-        phone TEXT PRIMARY KEY,
-        count INTEGER NOT NULL DEFAULT 1,
-        reset_at INTEGER NOT NULL
-      )`);
-      this._rateLimitTableReady = true;
-    } catch(e) {}
-  }
-
+  // otp_rate_limits table is created by db/init.js schema
   // Rate limit check: max 3 OTP requests per 15 minutes per phone
-  _checkRateLimit(phone) {
+  async _checkRateLimit(phone) {
     try {
-      this._ensureTable();
       const db = require('../../db/init');
       const now = Date.now();
       const resetAt = now + 15 * 60 * 1000;
 
-      const row = db.prepare('SELECT count, reset_at FROM otp_rate_limits WHERE phone = ?').get(phone);
+      const row = (await db.get('SELECT count, reset_at FROM otp_rate_limits WHERE phone = ?', [phone]));
 
       if (!row || now > row.reset_at) {
         // First request or window expired
-        db.prepare('INSERT OR REPLACE INTO otp_rate_limits (phone, count, reset_at) VALUES (?, 1, ?)').run(phone, resetAt);
+        (await db.run('INSERT INTO otp_rate_limits (phone, count, reset_at) VALUES (?, 1, ?) ON CONFLICT (phone) DO UPDATE SET count = 1, reset_at = EXCLUDED.reset_at', [phone, resetAt]));
         return { ok: true };
       }
 
@@ -68,18 +54,17 @@ class MSG91Provider extends IAuthProvider {
         return { ok: false, error: `Too many OTP requests. Try again in ${mins} minutes.` };
       }
 
-      db.prepare('UPDATE otp_rate_limits SET count = count + 1 WHERE phone = ?').run(phone);
+      (await db.run('UPDATE otp_rate_limits SET count = count + 1 WHERE phone = ?', [phone]));
       return { ok: true };
     } catch(e) {
       return { ok: true }; // fail open — don't block user if DB error
     }
   }
 
-  cleanup() {
+  async cleanup() {
     try {
-      this._ensureTable();
       const db = require('../../db/init');
-      db.prepare('DELETE FROM otp_rate_limits WHERE reset_at < ?').run(Date.now());
+      (await db.run('DELETE FROM otp_rate_limits WHERE reset_at < ?', [Date.now()]));
     } catch(e) {}
   }
 
@@ -92,7 +77,7 @@ class MSG91Provider extends IAuthProvider {
       }
 
       // Check rate limit
-      const rateCheck = this._checkRateLimit(cleanPhone);
+      const rateCheck = await this._checkRateLimit(cleanPhone);
       if (!rateCheck.ok) return rateCheck;
 
       // Check if configured

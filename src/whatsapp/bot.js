@@ -107,12 +107,12 @@ Reply *confirm* to place order, or *address <new address>* to change address.`
   );
 }
 
-function rewardsMsg(phone) {
-  const rows = db.prepare(
+async function rewardsMsg(phone) {
+  const rows = (await db.all(
     `SELECT amount, expires_at, used FROM rewards
      WHERE phone = ? AND used = 0 AND expires_at > datetime('now')
      ORDER BY expires_at ASC`
-  ).all(phone);
+  , [phone]));
   if (!rows.length) return 'You have no active MeatPe Cash 🎁\nOrder ₹500+ to earn ₹30 cashback.';
   const total = rows.reduce((s, r) => s + r.amount, 0);
   const lines = rows.map(r => `• ₹${r.amount} — expires ${r.expires_at.split(' ')[0]}`);
@@ -151,48 +151,55 @@ function parseAddress(text) {
 }
 
 // ===== Order placement =====
-function placeOrder(phone, session, customer) {
+async function placeOrder(phone, session, customer) {
   const { subtotal } = summarizeCart(session.cart);
   const isPlus = customer && customer.is_plus === 1;
   const delivery = calcDelivery(subtotal, isPlus);
   const total = subtotal + delivery;
 
-  const stmt = db.prepare(`
+  const stmt = { run: (...a) => db.run(`
     INSERT INTO orders (phone, items_json, subtotal, delivery_fee, total, address, source)
     VALUES (?, ?, ?, ?, ?, ?, 'whatsapp')
-  `);
-  const info = stmt.run(
+  `, a), get: (...a) => db.get(`
+    INSERT INTO orders (phone, items_json, subtotal, delivery_fee, total, address, source)
+    VALUES (?, ?, ?, ?, ?, ?, 'whatsapp')
+  `, a), all: (...a) => db.all(`
+    INSERT INTO orders (phone, items_json, subtotal, delivery_fee, total, address, source)
+    VALUES (?, ?, ?, ?, ?, ?, 'whatsapp')
+  `, a) };
+  const info = (await stmt.run(
     phone,
     JSON.stringify(session.cart),
     subtotal,
     delivery,
     total,
     customer && customer.address ? customer.address : ''
-  );
+  ));
 
   // Reward
   const reward = rewardEarned(subtotal);
   if (reward > 0) {
-    db.prepare(`
+    (await db.run(`
       INSERT INTO rewards (phone, amount, expires_at)
       VALUES (?, ?, datetime('now', '+15 days'))
-    `).run(phone, reward);
+    `, [phone, reward]));
   }
 
   return { orderId: info.lastInsertRowid, subtotal, delivery, total, reward };
 }
 
 // ===== Main handler =====
-function handleMessage({ from, body }) {
+async function handleMessage({ from, body }) {
+  await require('../data/store').ensureData();
   const phone = from; // already includes "whatsapp:+91..."
   const text = (body || '').trim();
   const lower = text.toLowerCase();
-  const session = getSession(phone);
-  const customer = getCustomer(phone);
+  const session = await getSession(phone);
+  const customer = await getCustomer(phone);
 
   // Greetings / start
   if (['hi', 'hii', 'hello', 'hey', 'start', 'menu start', 'namaste'].includes(lower)) {
-    saveSession(phone, 'home', session.cart);
+    await saveSession(phone, 'home', session.cart);
     return welcomeMsg(customer && customer.name);
   }
 
@@ -202,12 +209,12 @@ function handleMessage({ from, body }) {
   if (lower === '3' || lower === 'order' || lower === 'checkout') {
     if (!session.cart.length) return 'Cart is empty. Type *menu* to add items.';
     if (!customer || !customer.address) {
-      saveSession(phone, 'awaiting_address', session.cart);
+      await saveSession(phone, 'awaiting_address', session.cart);
       return 'Please share your *delivery address* (full address with landmark + pincode).';
     }
     return checkoutPreviewMsg(session, customer);
   }
-  if (lower === '4' || lower === 'rewards') return rewardsMsg(phone);
+  if (lower === '4' || lower === 'rewards') return await rewardsMsg(phone);
   if (lower === '5' || lower === 'plus')    return plusMsg();
   if (lower === '6' || lower === 'human')   return '👤 A team member will reach out shortly. For urgent: call *+91-XXXXXXXXXX*.';
 
@@ -236,7 +243,7 @@ function handleMessage({ from, body }) {
     const existing = session.cart.find(c => c.code === item.code);
     if (existing) existing.qty += add.qty;
     else session.cart.push({ code: item.code, name: item.name, price: item.price, unit: item.unit, qty: add.qty });
-    saveSession(phone, session.state || 'shopping', session.cart);
+    await saveSession(phone, session.state || 'shopping', session.cart);
     const { subtotal } = summarizeCart(session.cart);
     return `✅ Added: ${item.name} × ${add.qty}\nSubtotal: ₹${subtotal}\n\nType *cart* to view, *order* to checkout, or *menu* for more.`;
   }
@@ -246,22 +253,22 @@ function handleMessage({ from, body }) {
   if (rmIdx !== null) {
     if (rmIdx < 0 || rmIdx >= session.cart.length) return 'Invalid item number.';
     const removed = session.cart.splice(rmIdx, 1)[0];
-    saveSession(phone, session.state, session.cart);
+    await saveSession(phone, session.state, session.cart);
     return `🗑️ Removed: ${removed.name}\n\n${cartMsg(session)}`;
   }
 
   if (lower === 'clear') {
-    saveSession(phone, 'home', []);
+    await saveSession(phone, 'home', []);
     return 'Cart cleared 🧹\nType *menu* to start fresh.';
   }
 
   // Address change/set
   const newAddr = parseAddress(text);
   if (newAddr) {
-    upsertCustomer(phone, { address: newAddr });
+    await upsertCustomer(phone, { address: newAddr });
     if (session.state === 'awaiting_address' && session.cart.length) {
-      const c = getCustomer(phone);
-      saveSession(phone, 'awaiting_confirm', session.cart);
+      const c = await getCustomer(phone);
+      await saveSession(phone, 'awaiting_confirm', session.cart);
       return `📍 Address saved.\n\n${checkoutPreviewMsg(session, c)}`;
     }
     return '📍 Address saved.';
@@ -269,22 +276,22 @@ function handleMessage({ from, body }) {
 
   // If we are awaiting address and user just sent free text, treat as address
   if (session.state === 'awaiting_address' && text.length > 8) {
-    upsertCustomer(phone, { address: text });
-    const c = getCustomer(phone);
-    saveSession(phone, 'awaiting_confirm', session.cart);
+    await upsertCustomer(phone, { address: text });
+    const c = await getCustomer(phone);
+    await saveSession(phone, 'awaiting_confirm', session.cart);
     return `📍 Address saved.\n\n${checkoutPreviewMsg(session, c)}`;
   }
 
   // Confirm
   if (lower === 'confirm' || lower === 'yes') {
     if (!session.cart.length) return 'Cart is empty.';
-    const c = getCustomer(phone);
+    const c = await getCustomer(phone);
     if (!c || !c.address) {
-      saveSession(phone, 'awaiting_address', session.cart);
+      await saveSession(phone, 'awaiting_address', session.cart);
       return 'Please share your *delivery address* first.';
     }
-    const result = placeOrder(phone, session, c);
-    clearSession(phone);
+    const result = await placeOrder(phone, session, c);
+    await clearSession(phone);
     const rewardLine = result.reward > 0 ? `\n🎁 You earned ₹${result.reward} MeatPe Cash!` : '';
     return (
 `✅ *Order Placed!*

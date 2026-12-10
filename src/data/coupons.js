@@ -1,11 +1,7 @@
 // Coupons — discount codes managed via /admin/coupons.
-// Stored in /data/coupons.json (auto-seeded with sample codes).
-
-const fs = require('fs');
-const path = require('path');
-
-const DATA_DIR = path.join(__dirname, '..', '..', 'data');
-const FILE = path.join(DATA_DIR, 'coupons.json');
+// Stored in Postgres (coupons table, seeded from data/coupons.json);
+// reads via ./store cache, writes async.
+const store = require('./store');
 
 // Default sample coupons (active by default, demo)
 const defaults = [
@@ -41,26 +37,11 @@ const defaults = [
   },
 ];
 
-function ensureDir() {
-  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-}
 function read() {
-  ensureDir();
-  if (!fs.existsSync(FILE)) {
-    fs.writeFileSync(FILE, JSON.stringify(defaults, null, 2));
-    return defaults.slice();
-  }
-  try {
-    const data = JSON.parse(fs.readFileSync(FILE, 'utf8'));
-    return Array.isArray(data) ? data : defaults.slice();
-  } catch (e) {
-    console.warn('coupons.json read failed:', e.message);
-    return defaults.slice();
-  }
+  return store.getCouponsCache();
 }
-function write(items) {
-  ensureDir();
-  fs.writeFileSync(FILE, JSON.stringify(items, null, 2));
+async function write(items) {
+  await store.saveCoupons(items);
 }
 
 function listAll() {
@@ -119,17 +100,17 @@ function validate(input) {
   return { ok: true, item: { code, type, value, minOrder, maxDiscount, description, active, expiresAt } };
 }
 
-function add(input) {
+async function add(input) {
   const v = validate(input);
   if (!v.ok) return { ok: false, error: v.errors.join('; ') };
   const items = read();
   if (items.some(c => c.code.toUpperCase() === v.item.code)) return { ok: false, error: `Code ${v.item.code} already exists` };
   items.push(v.item);
-  write(items);
+  await write(items);
   return { ok: true, item: v.item };
 }
 
-function update(code, patch) {
+async function update(code, patch) {
   const items = read();
   const idx = items.findIndex(c => c.code.toUpperCase() === String(code).toUpperCase());
   if (idx === -1) return { ok: false, error: 'Coupon not found' };
@@ -137,16 +118,16 @@ function update(code, patch) {
   const v = validate(merged);
   if (!v.ok) return { ok: false, error: v.errors.join('; ') };
   items[idx] = v.item;
-  write(items);
+  await write(items);
   return { ok: true, item: v.item };
 }
 
-function remove(code) {
+async function remove(code) {
   const items = read();
   const idx = items.findIndex(c => c.code.toUpperCase() === String(code).toUpperCase());
   if (idx === -1) return { ok: false, error: 'Coupon not found' };
   const removed = items.splice(idx, 1)[0];
-  write(items);
+  await write(items);
   return { ok: true, code: removed.code };
 }
 

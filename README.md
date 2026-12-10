@@ -28,8 +28,9 @@ npm install
 cp .env.example .env
 # Edit .env with your configuration
 
-# Initialize database (creates tables + backups)
-node src/db/init.js
+# Initialize database (Postgres via DATABASE_URL; creates schema + seeds
+# catalog/coupons/settings/stock from data/*.json on first run)
+npm run seed
 
 # Start server
 npm start
@@ -41,8 +42,8 @@ npm start
 # Start development server
 npm run dev
 
-# Check database integrity
-node -e "const {verifyIntegrity} = require('./src/db/migrations'); const db = require('./src/db/init'); console.log(verifyIntegrity(db));"
+# Check database tables
+node src/db/init.js
 
 # Create manual backup
 node src/db/scheduled-backup.js
@@ -59,8 +60,23 @@ pm2 restart meetpe
 
 # Verify deployment
 pm2 logs meetpe --lines 30
-node -e "const db = require('./src/db/init'); console.log('Data:', db.prepare('SELECT COUNT(*) FROM customers').get());"
+node -e "const db=require('./src/db/init'); db.get('SELECT COUNT(*) AS c FROM customers').then(r=>{console.log('Customers:',r.c); return db.pool().end();});"
 ```
+
+### Vercel + Supabase (serverless)
+
+- Database: standard Postgres via `DATABASE_URL` (use Supabase's Supavisor
+  transaction-pooling URL, port 6543). Schema: `supabase/schema.sql`
+  (also auto-applied idempotently on boot; seed with `npm run seed`).
+- No Supabase Auth/RLS lock-in: OTP + sessions are app-owned tables, so the
+  DB can be `pg_dump`'d to any Postgres (e.g. EC2) at any time.
+- Uploads: set `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` (+ bucket
+  `SUPABASE_STORAGE_BUCKET`, default `photos`) for Supabase Storage;
+  unset = disk `public/photos` (EC2 mode).
+- Cron: Vercel Cron hits `/api/cron/subscriptions` + `/api/cron/backup`
+  (see `vercel.json`); set `CRON_SECRET`. EC2/pm2 mode schedules in-process.
+- Dual mode: `node src/server.js` listens (EC2); `api/index.js` exports the
+  app for Vercel. Same code, same database.
 
 ---
 

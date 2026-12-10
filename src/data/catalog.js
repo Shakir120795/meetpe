@@ -1,19 +1,13 @@
 // MeatPe Catalog
 // =============================================================
-// Catalog is now stored in /data/catalog.json (editable at runtime
-// via the admin panel). The file is auto-seeded from the defaults
-// below the first time the server starts.
+// Catalog + stock live in Postgres (catalog_items / stock_state tables),
+// seeded on first boot from data/catalog.json + data/stock.json.
+// Reads are synchronous from the in-memory cache in ./store.js
+// (ensureData() is awaited per request by middleware); writes are async
+// and persist to Postgres. Editable at runtime via the admin panel.
 // =============================================================
 
-const fs = require('fs');
-const path = require('path');
-
-const DATA_DIR    = path.join(__dirname, '..', '..', 'data');
-const CATALOG_FILE = path.join(DATA_DIR, 'catalog.json');
-const STOCK_FILE   = path.join(DATA_DIR, 'stock.json');
-
-const CATALOG_BACKUP_DIR = path.join(DATA_DIR, 'catalog-backups');
-const MAX_CATALOG_BACKUPS = 20;
+const store = require('./store');
 
 // ---- Defaults (used only on first run) ----
 const defaultCatalog = [
@@ -84,181 +78,27 @@ const categoryLabels = {
 };
 const VALID_CATEGORIES = Object.keys(categoryLabels);
 
-// ===== CATALOG FILE I/O =====
-function ensureDataDir() {
-  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-function ensureCatalogBackupDir() {
-  ensureDataDir();
-
-  if (!fs.existsSync(CATALOG_BACKUP_DIR)) {
-    fs.mkdirSync(CATALOG_BACKUP_DIR, { recursive: true });
-  }
-}
-
-function createCatalogBackup() {
-  if (!fs.existsSync(CATALOG_FILE)) return null;
-
-  ensureCatalogBackupDir();
-
-  const now = new Date();
-  const stamp =
-    now.getFullYear().toString() +
-    String(now.getMonth() + 1).padStart(2, '0') +
-    String(now.getDate()).padStart(2, '0') + '-' +
-    String(now.getHours()).padStart(2, '0') +
-    String(now.getMinutes()).padStart(2, '0') +
-    String(now.getSeconds()).padStart(2, '0') + '-' +
-    String(now.getMilliseconds()).padStart(3, '0');
-
-  const backupFile = path.join(
-    CATALOG_BACKUP_DIR,
-    `catalog-${stamp}.json`
-  );
-
-  fs.copyFileSync(CATALOG_FILE, backupFile);
-
-  // Keep only the newest backups.
-  const backups = fs.readdirSync(CATALOG_BACKUP_DIR)
-    .filter(name => /^catalog-\d{8}-\d{6}-\d{3}\.json$/.test(name))
-    .sort()
-    .reverse();
-
-  for (const oldBackup of backups.slice(MAX_CATALOG_BACKUPS)) {
-    try {
-      fs.unlinkSync(path.join(CATALOG_BACKUP_DIR, oldBackup));
-    } catch (e) {
-      console.warn('Could not remove old catalog backup:', e.message);
-    }
-  }
-
-  return backupFile;
-}
-
-function getLatestCatalogBackup() {
-  if (!fs.existsSync(CATALOG_BACKUP_DIR)) return null;
-
-  const backups = fs.readdirSync(CATALOG_BACKUP_DIR)
-    .filter(name => /^catalog-\d{8}-\d{6}-\d{3}\.json$/.test(name))
-    .sort()
-    .reverse();
-
-  return backups.length
-    ? path.join(CATALOG_BACKUP_DIR, backups[0])
-    : null;
-}
-
+// ===== CATALOG / STOCK I/O (Postgres via ./store cache) =====
 function readCatalog() {
-  ensureDataDir();
-
-  if (!fs.existsSync(CATALOG_FILE)) {
-    const initial = defaultCatalog.map(item => ({ ...item }));
-
-    fs.writeFileSync(
-      CATALOG_FILE,
-      JSON.stringify(initial, null, 2),
-      'utf8'
-    );
-
-    return initial;
-  }
-
-  try {
-    const raw = fs.readFileSync(CATALOG_FILE, 'utf8');
-    const data = JSON.parse(raw);
-
-    if (!Array.isArray(data)) {
-      throw new Error('catalog.json must contain an array');
-    }
-
-    return data;
-  } catch (e) {
-    console.error('❌ catalog.json is invalid:', e.message);
-
-    // Never silently replace real catalog data with defaultCatalog.
-    const latestBackup = getLatestCatalogBackup();
-
-    if (latestBackup) {
-      try {
-        const rawBackup = fs.readFileSync(latestBackup, 'utf8');
-        const backupData = JSON.parse(rawBackup);
-
-        if (!Array.isArray(backupData)) {
-          throw new Error('Latest backup is not a valid catalog array');
-        }
-
-        // Restore the last known-good catalog.
-        fs.copyFileSync(latestBackup, CATALOG_FILE);
-
-        console.warn(
-          '✅ catalog.json restored from backup:',
-          path.basename(latestBackup)
-        );
-
-        return backupData;
-      } catch (restoreError) {
-        throw new Error(
-          `Catalog recovery failed: ${restoreError.message}`
-        );
-      }
-    }
-
-    // No valid backup exists, so fail loudly instead of deleting/replacing
-    // customer data with defaults.
-    throw new Error(
-      'catalog.json is corrupted and no valid catalog backup exists'
-    );
-  }
+  return store.getCatalogCache();
 }
 
-function writeCatalog(items) {
-  ensureDataDir();
-  ensureCatalogBackupDir();
-
+async function writeCatalog(items) {
   if (!Array.isArray(items)) {
     throw new TypeError('writeCatalog expects an array');
   }
-
-  // Backup current catalog BEFORE changing it.
-  createCatalogBackup();
-
-  const tempFile = `${CATALOG_FILE}.tmp`;
-
   try {
-    fs.writeFileSync(
-      tempFile,
-      JSON.stringify(items, null, 2),
-      'utf8'
-    );
-
-    // Atomic replacement: catalog.json is replaced only after the
-    // complete temporary file has been successfully written.
-    fs.renameSync(tempFile, CATALOG_FILE);
+    await store.saveCatalog(items);
   } catch (e) {
-    try {
-      if (fs.existsSync(tempFile)) {
-        fs.unlinkSync(tempFile);
-      }
-    } catch (_) {}
-
     throw new Error(`Failed to save catalog: ${e.message}`);
   }
 }
 
-// ===== STOCK FILE I/O =====
 function loadStock() {
-  try {
-    if (!fs.existsSync(STOCK_FILE)) return { outOfStock: [] };
-    const data = JSON.parse(fs.readFileSync(STOCK_FILE, 'utf8'));
-    return { outOfStock: Array.isArray(data.outOfStock) ? data.outOfStock : [] };
-  } catch (e) {
-    console.warn('stock.json read failed:', e.message);
-    return { outOfStock: [] };
-  }
+  return store.getStockCache();
 }
-function saveStock(state) {
-  ensureDataDir();
-  fs.writeFileSync(STOCK_FILE, JSON.stringify(state, null, 2));
+async function saveStock(state) {
+  await store.saveStock(state);
 }
 
 // ===== Public helpers =====
@@ -292,7 +132,7 @@ function isInStock(code) {
   const { outOfStock } = loadStock();
   return !outOfStock.map(c => c.toUpperCase()).includes(String(code).toUpperCase());
 }
-function setStock(code, inStock) {
+async function setStock(code, inStock) {
   const item = findByCode(code);
   if (!item) return { ok: false, error: `Item ${code} not found` };
   const state = loadStock();
@@ -302,7 +142,7 @@ function setStock(code, inStock) {
   } else if (!state.outOfStock.map(c => c.toUpperCase()).includes(upper)) {
     state.outOfStock.push(item.code);
   }
-  saveStock(state);
+  await saveStock(state);
   return { ok: true, code: item.code, inStock };
 }
 function catalogWithStock() {
@@ -396,7 +236,7 @@ function validateItem(input, { existingCode } = {}) {
   };
 }
 
-function addItem(input) {
+async function addItem(input) {
   const v = validateItem(input);
   if (!v.ok) return { ok: false, error: v.errors.join('; ') };
   const items = readCatalog();
@@ -404,7 +244,7 @@ function addItem(input) {
     return { ok: false, error: `Code ${v.item.code} already exists` };
   }
   items.push(v.item);
-  writeCatalog(items);
+  await writeCatalog(items);
   return { ok: true, item: v.item };
 }
 
@@ -416,7 +256,7 @@ function isMeaningfullyEmpty(value) {
   return false;
 }
 
-function updateItem(code, patch = {}) {
+async function updateItem(code, patch = {}) {
   const items = readCatalog();
   const idx = items.findIndex(
     i => i.code.toUpperCase() === String(code).toUpperCase()
@@ -515,7 +355,7 @@ function updateItem(code, patch = {}) {
   updated.code = existing.code;
 
   items[idx] = updated;
-  writeCatalog(items);
+  await writeCatalog(items);
 
   return {
     ok: true,
@@ -523,16 +363,16 @@ function updateItem(code, patch = {}) {
   };
 }
 
-function deleteItem(code) {
+async function deleteItem(code) {
   const items = readCatalog();
   const idx = items.findIndex(i => i.code.toUpperCase() === String(code).toUpperCase());
   if (idx === -1) return { ok: false, error: 'Item not found' };
   const removed = items.splice(idx, 1)[0];
-  writeCatalog(items);
+  await writeCatalog(items);
   // Also clean up out-of-stock list
   const state = loadStock();
   state.outOfStock = state.outOfStock.filter(c => c.toUpperCase() !== removed.code.toUpperCase());
-  saveStock(state);
+  await saveStock(state);
   return { ok: true, code: removed.code };
 }
 
@@ -564,6 +404,7 @@ module.exports = {
   updateItem,
   deleteItem,
   suggestNextCode,
+  saveCatalogItems: writeCatalog,
 };
 
 

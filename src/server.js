@@ -1,6 +1,7 @@
-// MeatPe — main server
+// MeatPe — main server (dual mode: Vercel serverless via api/index.js,
+// or long-running EC2/pm2 via `node src/server.js`)
 require('dotenv').config();
-require('./db/init'); // ensure DB ready
+const db = require('./db/init'); // Postgres helper + ensureDb()
 
 const path = require('path');
 const express = require('express');
@@ -17,8 +18,19 @@ const crypto = require('crypto');
 const app = express();
 app.set('trust proxy', 1); // Trust first proxy (nginx/cloudflare) — must be set before rate limiters
 
+// Express 4 does not forward async handler rejections to error middleware;
+// wrap every registered handler/middleware so failures become 500s, not hangs.
+for (const method of ['get', 'post', 'put', 'delete', 'patch', 'all', 'use']) {
+  const orig = app[method].bind(app);
+  app[method] = (...args) => orig(...args.map((a) =>
+    typeof a === 'function' && a.length < 4
+      ? (req, res, next) => Promise.resolve(a(req, res, next)).catch(next)
+      : a
+  ));
+}
+
 // HTTPS Enforcement - redirect HTTP to HTTPS in production
-app.use((req, res, next) => {
+app.use(async (req, res, next) => {
   // Skip in development (localhost)
   if (req.hostname === 'localhost' || req.hostname === '127.0.0.1') {
     return next();
@@ -58,7 +70,7 @@ app.use(helmet({
 }));
 
 // CORS - only allow our own domain
-app.use((req, res, next) => {
+app.use(async (req, res, next) => {
   const allowedOrigins = [
     'https://nonvegonwheel.in',
     'https://www.nonvegonwheel.in',
@@ -110,41 +122,26 @@ function generateToken() {
   return crypto.randomBytes(32).toString('hex');
 }
 
-let _sessionDbReady = false;
-function ensureSessionTables() {
-  if (_sessionDbReady) return;
-  try {
-    db.exec(`CREATE TABLE IF NOT EXISTS customer_sessions (
-      token TEXT PRIMARY KEY,
-      phone TEXT NOT NULL,
-      created_at INTEGER NOT NULL
-    )`);
-    _sessionDbReady = true;
-  } catch(e) {}
-}
-
-function createSession(phone) {
-  ensureSessionTables();
+async function createSession(phone) {
   const token = generateToken();
   const now = Date.now();
-  db.prepare('INSERT OR REPLACE INTO customer_sessions (token, phone, created_at) VALUES (?, ?, ?)').run(token, phone, now);
-  db.prepare('DELETE FROM customer_sessions WHERE created_at < ?').run(now - 30 * 24 * 60 * 60 * 1000);
+  (await db.run('INSERT INTO customer_sessions (token, phone, created_at) VALUES (?, ?, ?) ON CONFLICT (token) DO UPDATE SET phone = EXCLUDED.phone, created_at = EXCLUDED.created_at', [token, phone, now]));
+  (await db.run('DELETE FROM customer_sessions WHERE created_at < ?', [now - 30 * 24 * 60 * 60 * 1000]));
   return token;
 }
 
-function getSessionPhone(req) {
-  ensureSessionTables();
+async function getSessionPhone(req) {
   const auth = req.headers['authorization'] || req.headers['x-auth-token'] || req.query.token;
   if (!auth) return null;
   const token = auth.replace('Bearer ', '');
-  const session = db.prepare('SELECT phone FROM customer_sessions WHERE token = ?').get(token);
+  const session = (await db.get('SELECT phone FROM customer_sessions WHERE token = ?', [token]));
   if (!session) return null;
   return session.phone;
 }
 
 // Middleware: require valid session
-function requireAuth(req, res, next) {
-  const phone = getSessionPhone(req);
+async function requireAuth(req, res, next) {
+  const phone = await getSessionPhone(req);
   if (!phone) return res.status(401).json({ ok: false, error: 'Authentication required' });
   req.sessionPhone = phone;
   next();
@@ -199,24 +196,12 @@ function sanitizeStr(str, maxLen = 500) {
     .slice(0, maxLen);
 }
 
-// File upload config — saves to public/photos/
-const uploadDir = path.join(__dirname, '..', 'public', 'photos');
+// File upload config — memory storage; persisted by services/uploads.js
+// (Supabase Storage when configured, else disk public/photos for EC2 mode)
 const fs = require('fs');
-if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
-
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, uploadDir),
-  filename: (req, file, cb) => {
-    // Sanitize filename to prevent path traversal
-    const sanitizedOriginal = path.basename(file.originalname).replace(/[^a-zA-Z0-9._-]/g, '');
-    const ext = path.extname(sanitizedOriginal).toLowerCase() || '.jpg';
-    // Unique name: timestamp + random + sanitized extension
-    const name = Date.now() + '-' + Math.random().toString(36).slice(2, 8) + ext;
-    cb(null, name);
-  },
-});
+const { uploadFile } = require('./services/uploads');
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 }, // 5MB max
   fileFilter: (req, file, cb) => {
     const allowed = ['.jpg', '.jpeg', '.png', '.webp', '.gif'];
@@ -239,11 +224,12 @@ function parseAddress(addr) {
 
 
 const { twimlReply, sendMessage } = require('./whatsapp/twilio');
+const { handleMessage } = require('./whatsapp/bot');
 const { handleInstagramWebhook } = require('./instagram/replies');
 const { postRandomSample } = require('./instagram/post');
 const {
   catalogWithStock, setStock, findByCode, loadStock,
-  getCatalog, addItem, updateItem, deleteItem, suggestNextCode, VALID_CATEGORIES,
+  getCatalog, addItem, updateItem, deleteItem, suggestNextCode, VALID_CATEGORIES, saveCatalogItems,
 } = require('./data/catalog');
 const coupons = require('./data/coupons');
 const settings = require('./data/settings');
@@ -262,8 +248,21 @@ app.use(express.static(path.join(__dirname, '..', 'public'), {
   index: false // Don't auto-serve index.html
 }));
 
+// Ensure Postgres schema + data cache are ready before any route runs.
+// Cheap no-op after first load (cache refresh at most every 30s).
+app.use(async (req, res, next) => {
+  try {
+    await db.ensureDb();
+    await require('./data/store').ensureData();
+    next();
+  } catch (e) {
+    console.error('DB init failed:', e.message);
+    res.status(500).json({ ok: false, error: 'Database unavailable' });
+  }
+});
+
 // ===== Serve index.html with MSG91 token injected =====
-app.get('/', (req, res) => {
+app.get('/', async (req, res) => {
   const indexPath = path.join(__dirname, '..', 'public', 'index.html');
   let html = fs.readFileSync(indexPath, 'utf8');
   // MSG91 widget tokenAuth = Widget Token (from MSG91 widget settings, NOT the auth key)
@@ -274,12 +273,12 @@ app.get('/', (req, res) => {
   res.send(html);
 });
 
-app.get('/index.html', (req, res) => {
+app.get('/index.html', async (req, res) => {
   res.redirect('/');
 });
 
 // ===== Serve rider.html with MSG91 token injected =====
-app.get('/rider', (req, res) => {
+app.get('/rider', async (req, res) => {
   const riderPath = path.join(__dirname, '..', 'public', 'rider.html');
   let html = fs.readFileSync(riderPath, 'utf8');
   const widgetToken = process.env.MSG91_WIDGET_TOKEN || '';
@@ -288,34 +287,34 @@ app.get('/rider', (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.send(html);
 });
-app.get('/rider.html', (req, res) => res.redirect('/rider'));
+app.get('/rider.html', async (req, res) => res.redirect('/rider'));
 
 // ===== Public menu API for the website =====
-app.get('/api/menu', (req, res) => {
+app.get('/api/menu', async (req, res) => {
   const items = catalogWithStock().filter(i => i.listed !== false); // Only show listed items
   
   // Add rating data for each item
-  const itemsWithRatings = items.map(item => {
-    const ratingData = db.prepare(`
+  const itemsWithRatings = await Promise.all(items.map(async (item) => {
+    const ratingData = (await db.get(`
       SELECT 
         COUNT(*) as review_count,
         AVG(rating) as avg_rating
       FROM reviews 
       WHERE item_code = ?
-    `).get(item.code);
+    `, [item.code]));
     
     return {
       ...item,
       rating: ratingData.avg_rating ? Number(ratingData.avg_rating.toFixed(1)) : 0,
       review_count: ratingData.review_count || 0
     };
-  });
+  }));
   
   res.json(itemsWithRatings);
 });
 
 // ===== Public single-product detail API =====
-app.get('/api/menu/:code', (req, res) => {
+app.get('/api/menu/:code', async (req, res) => {
   try {
     const code = String(req.params.code || '').trim();
 
@@ -337,13 +336,13 @@ app.get('/api/menu/:code', (req, res) => {
       });
     }
 
-    const ratingData = db.prepare(`
+    const ratingData = (await db.get(`
       SELECT
         COUNT(*) AS review_count,
         AVG(rating) AS avg_rating
       FROM reviews
       WHERE item_code = ?
-    `).get(item.code);
+    `, [item.code]));
 
     res.json({
       ok: true,
@@ -365,14 +364,14 @@ app.get('/api/menu/:code', (req, res) => {
 });
 
 // ===== Image upload endpoint =====
-app.post('/api/upload', requireAdmin, upload.array('images', 10), (req, res) => {
+app.post('/api/upload', requireAdmin, upload.array('images', 10), async (req, res) => {
   if (!req.files || !req.files.length) return res.status(400).json({ ok: false, error: 'No files uploaded' });
-  const urls = req.files.map(f => '/photos/' + f.filename);
+  const urls = [];
+  for (const f of req.files) urls.push(await uploadFile(f));
   res.json({ ok: true, urls });
 });
 
 // ===== Public order API — used by website checkout form =====
-const db = require('./db/init');
 
 // Customer notification helper — sends WhatsApp messages on status changes
 function buildCustomerMessage(status, order) {
@@ -464,7 +463,7 @@ async function notifyCustomer(order, status) {
   }
 }
 
-app.post('/api/order', (req, res) => {
+app.post('/api/order', async (req, res) => {
   try {
     // Check if store is open
     const storeSettings = require('./data/settings').get();
@@ -488,7 +487,7 @@ app.post('/api/order', (req, res) => {
 
     // Check if user is blocked
     const webPhoneCheck = `web:+91${cleanPhone}`;
-    const blockedCheck = db.prepare('SELECT is_blocked FROM customers WHERE phone = ?').get(webPhoneCheck);
+    const blockedCheck = (await db.get('SELECT is_blocked FROM customers WHERE phone = ?', [webPhoneCheck]));
     if (blockedCheck && blockedCheck.is_blocked) {
       return res.status(403).json({ ok: false, error: 'Your account has been suspended. Contact support.' });
     }
@@ -530,10 +529,10 @@ app.post('/api/order', (req, res) => {
     
     // Check for membership credits
     let usedCredit = false;
-    const customer = db.prepare(`
+    const customer = (await db.get(`
       SELECT delivery_credits, membership_start, membership_zone 
       FROM customers WHERE phone = ?
-    `).get(webPhone);
+    `, [webPhone]));
     
     if (customer && customer.delivery_credits > 0 && customer.membership_start) {
       // Check if membership is still valid (within 30 days)
@@ -553,7 +552,7 @@ app.post('/api/order', (req, res) => {
     let actualWalletDeducted = 0;
 
     if (walletAmt > 0) {
-      const customerWallet = db.prepare('SELECT wallet_balance FROM customers WHERE phone = ?').get(webPhone);
+      const customerWallet = (await db.get('SELECT wallet_balance FROM customers WHERE phone = ?', [webPhone]));
       const currentBalance = customerWallet?.wallet_balance || 0;
       
       // Only deduct what's available (prevent negative balance)
@@ -585,35 +584,33 @@ app.post('/api/order', (req, res) => {
     const cashbackMinOrder = wr.cashbackMinOrder || 299;
 
     // Upsert customer
-    db.prepare(`
+    (await db.run(`
       INSERT INTO customers (phone, name, address) VALUES (?, ?, ?)
       ON CONFLICT(phone) DO UPDATE SET name = excluded.name, address = excluded.address
-    `).run(webPhone, name, address);
+    `, [webPhone, name, address]));
 
     // Use transaction for atomic order creation + wallet deduction
-    const transaction = db.transaction(() => {
+    const transaction = () => db.tx(async (t) => {
       // Insert order
       // Add tip column if not exists
-      try { db.prepare('ALTER TABLE orders ADD COLUMN tip INTEGER DEFAULT 0').run(); } catch(e) {}
 
       const cleanSlot = delivery_slot || 'asap';
       const cleanPayment = payment || 'cod';
       const cleanNotes = (notes || '').trim();
-      const info = db.prepare(`
+      const info = (await t.run(`
         INSERT INTO orders (phone, items_json, subtotal, delivery_fee, total, address, source, payment_method, delivery_slot, notes, tip)
         VALUES (?, ?, ?, ?, ?, ?, 'web', ?, ?, ?, ?)
-      `).run(webPhone, JSON.stringify(cleanItems), subtotal, delivery, finalTotal, address, cleanPayment, cleanSlot, cleanNotes, tipAmount);
+      `, [webPhone, JSON.stringify(cleanItems), subtotal, delivery, finalTotal, address, cleanPayment, cleanSlot, cleanNotes, tipAmount]));
       const orderId = info.lastInsertRowid;
 
       // Deduct wallet server-side with balance check (prevent negative)
       if (actualWalletDeducted > 0) {
-        const currentWallet = db.prepare('SELECT wallet_balance FROM customers WHERE phone = ?').get(webPhone);
+        const currentWallet = (await t.get('SELECT wallet_balance FROM customers WHERE phone = ?', [webPhone]));
         const currentBalance = currentWallet?.wallet_balance || 0;
         
         // Double-check: only deduct if sufficient balance (race condition protection)
         if (currentBalance >= actualWalletDeducted) {
-          db.prepare('UPDATE customers SET wallet_balance = wallet_balance - ? WHERE phone = ? AND wallet_balance >= ?')
-            .run(actualWalletDeducted, webPhone, actualWalletDeducted);
+          (await t.run('UPDATE customers SET wallet_balance = wallet_balance - ? WHERE phone = ? AND wallet_balance >= ?', [actualWalletDeducted, webPhone, actualWalletDeducted]));
         } else {
           // Insufficient balance - abort transaction
           throw new Error('Insufficient wallet balance');
@@ -622,8 +619,7 @@ app.post('/api/order', (req, res) => {
       
       // Deduct membership credit if used
       if (usedCredit) {
-        db.prepare('UPDATE customers SET delivery_credits = delivery_credits - 1 WHERE phone = ?')
-          .run(webPhone);
+        (await t.run('UPDATE customers SET delivery_credits = delivery_credits - 1 WHERE phone = ?', [webPhone]));
       }
 
       return orderId;
@@ -631,7 +627,7 @@ app.post('/api/order', (req, res) => {
 
     let orderId;
     try {
-      orderId = transaction();
+      orderId = await transaction();
     } catch (e) {
       if (e.message === 'Insufficient wallet balance') {
         return res.status(400).json({ ok: false, error: 'Insufficient wallet balance. Please refresh and try again.' });
@@ -645,9 +641,9 @@ app.post('/api/order', (req, res) => {
       const rewardToAdd = Math.max(0, parseInt(rewardAmt, 10)); // Prevent negative rewards
       
       // Credit reward to wallet_balance
-      db.prepare('UPDATE customers SET wallet_balance = wallet_balance + ? WHERE phone = ?').run(rewardToAdd, webPhone);
+      (await db.run('UPDATE customers SET wallet_balance = wallet_balance + ? WHERE phone = ?', [rewardToAdd, webPhone]));
       // Also insert into rewards table so frontend "Reward Points" shows correctly
-      db.prepare(`INSERT INTO rewards (phone, amount, expires_at, used) VALUES (?, ?, datetime('now', '+${rewardExpiry} days'), 0)`).run(webPhone, rewardToAdd);
+      (await db.run(`INSERT INTO rewards (phone, amount, expires_at, used) VALUES (?, ?, datetime('now', '+${rewardExpiry} days'), 0)`, [webPhone, rewardToAdd]));
       earnedReward = rewardToAdd;
     }
     
@@ -657,10 +653,9 @@ app.post('/api/order', (req, res) => {
       cashbackEarned = Math.max(0, Math.min(Math.round(subtotal * cashbackPercent / 100), cashbackMax));
       if (cashbackEarned > 0) {
         // Credit cashback to wallet
-        db.prepare('UPDATE customers SET wallet_balance = wallet_balance + ? WHERE phone = ?')
-          .run(cashbackEarned, webPhone);
+        (await db.run('UPDATE customers SET wallet_balance = wallet_balance + ? WHERE phone = ?', [cashbackEarned, webPhone]));
         // Also log cashback in rewards table
-        db.prepare(`INSERT INTO rewards (phone, amount, expires_at, used) VALUES (?, ?, datetime('now', '+30 days'), 0)`).run(webPhone, cashbackEarned);
+        (await db.run(`INSERT INTO rewards (phone, amount, expires_at, used) VALUES (?, ?, datetime('now', '+30 days'), 0)`, [webPhone, cashbackEarned]));
       }
     }
 
@@ -714,14 +709,14 @@ Delivery: ₹${delivery}
 // ===== Saved Addresses API =====
 
 // GET /api/addresses?phone=XXXXXXXXXX — list saved addresses for a user
-app.get('/api/addresses', (req, res) => {
+app.get('/api/addresses', async (req, res) => {
   try {
     const { phone } = req.query;
     if (!phone) return res.status(400).json({ ok: false, error: 'phone required' });
     const cleanPhone = String(phone).replace(/\D/g, '');
     if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
     const waPhone = `web:+91${cleanPhone}`;
-    const addresses = db.prepare('SELECT * FROM saved_addresses WHERE phone = ? ORDER BY is_default DESC, id DESC').all(waPhone);
+    const addresses = (await db.all('SELECT * FROM saved_addresses WHERE phone = ? ORDER BY is_default DESC, id DESC', [waPhone]));
     res.json({ ok: true, addresses });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
@@ -729,7 +724,7 @@ app.get('/api/addresses', (req, res) => {
 });
 
 // POST /api/addresses — save a new address
-app.post('/api/addresses', (req, res) => {
+app.post('/api/addresses', async (req, res) => {
   try {
     const { phone, tag, address, is_default } = req.body || {};
     if (!phone || !address) return res.status(400).json({ ok: false, error: 'phone and address required' });
@@ -738,18 +733,18 @@ app.post('/api/addresses', (req, res) => {
     const waPhone = `web:+91${cleanPhone}`;
     
     // Count existing addresses
-    const count = db.prepare('SELECT COUNT(*) as cnt FROM saved_addresses WHERE phone = ?').get(waPhone);
-    const defaultCount = db.prepare('SELECT COUNT(*) as cnt FROM saved_addresses WHERE phone = ? AND is_default = 1').get(waPhone);
+    const count = (await db.get('SELECT COUNT(*) as cnt FROM saved_addresses WHERE phone = ?', [waPhone]));
+    const defaultCount = (await db.get('SELECT COUNT(*) as cnt FROM saved_addresses WHERE phone = ? AND is_default = 1', [waPhone]));
     if (count.cnt >= 5) return res.status(400).json({ ok: false, error: 'Max 5 addresses allowed' });
     
     // If setting as default, unset others
     if (is_default || count.cnt === 0 || defaultCount.cnt === 0) {
-      db.prepare('UPDATE saved_addresses SET is_default = 0 WHERE phone = ?').run(waPhone);
+      (await db.run('UPDATE saved_addresses SET is_default = 0 WHERE phone = ?', [waPhone]));
     }
     
-    const result = db.prepare(
+    const result = (await db.run(
       'INSERT INTO saved_addresses (phone, tag, address, is_default) VALUES (?, ?, ?, ?)'
-    ).run(waPhone, tag || 'Home', address.trim(), (is_default || count.cnt === 0 || defaultCount.cnt === 0) ? 1 : 0);
+    , [waPhone, tag || 'Home', address.trim(), (is_default || count.cnt === 0 || defaultCount.cnt === 0) ? 1 : 0]));
     
     res.json({ ok: true, id: result.lastInsertRowid });
   } catch (e) {
@@ -758,14 +753,14 @@ app.post('/api/addresses', (req, res) => {
 });
 
 // DELETE /api/addresses/:id — delete a saved address
-app.delete('/api/addresses/:id', (req, res) => {
+app.delete('/api/addresses/:id', async (req, res) => {
   try {
     const { phone } = req.query;
     if (!phone) return res.status(400).json({ ok: false, error: 'phone required' });
     const cleanPhone = String(phone).replace(/\D/g, '');
     const waPhone = `web:+91${cleanPhone}`;
     const id = parseInt(req.params.id, 10);
-    const result = db.prepare('DELETE FROM saved_addresses WHERE id = ? AND phone = ?').run(id, waPhone);
+    const result = (await db.run('DELETE FROM saved_addresses WHERE id = ? AND phone = ?', [id, waPhone]));
     if (result.changes === 0) return res.status(404).json({ ok: false, error: 'not found' });
     res.json({ ok: true });
   } catch (e) {
@@ -774,15 +769,15 @@ app.delete('/api/addresses/:id', (req, res) => {
 });
 
 // PUT /api/addresses/:id/default — set as default
-app.put('/api/addresses/:id/default', (req, res) => {
+app.put('/api/addresses/:id/default', async (req, res) => {
   try {
     const { phone } = req.body || {};
     if (!phone) return res.status(400).json({ ok: false, error: 'phone required' });
     const cleanPhone = String(phone).replace(/\D/g, '');
     const waPhone = `web:+91${cleanPhone}`;
     const id = parseInt(req.params.id, 10);
-    db.prepare('UPDATE saved_addresses SET is_default = 0 WHERE phone = ?').run(waPhone);
-    db.prepare('UPDATE saved_addresses SET is_default = 1 WHERE id = ? AND phone = ?').run(id, waPhone);
+    (await db.run('UPDATE saved_addresses SET is_default = 0 WHERE phone = ?', [waPhone]));
+    (await db.run('UPDATE saved_addresses SET is_default = 1 WHERE id = ? AND phone = ?', [id, waPhone]));
     res.json({ ok: true });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
@@ -790,7 +785,7 @@ app.put('/api/addresses/:id/default', (req, res) => {
 });
 
 // ===== Public coupon validation (used by website cart) =====
-app.post('/api/coupon/validate', (req, res) => {
+app.post('/api/coupon/validate', async (req, res) => {
   const { code, subtotal } = req.body || {};
   if (!code) return res.status(400).json({ ok: false, error: 'code required' });
   const sub = parseInt(subtotal, 10) || 0;
@@ -799,7 +794,7 @@ app.post('/api/coupon/validate', (req, res) => {
 });
 
 // ===== Public list of currently active coupons (for "Available offers" UI) =====
-app.get('/api/coupons', (req, res) => {
+app.get('/api/coupons', async (req, res) => {
   // Only show non-sensitive fields
   const list = coupons.listActive().map(c => ({
     code: c.code, type: c.type, value: c.value,
@@ -825,7 +820,7 @@ function calculateDistance(lat1, lon1, lat2, lon2) {
 }
 
 // POST /api/zone/detect - Calculate delivery zone based on customer location
-app.post('/api/zone/detect', (req, res) => {
+app.post('/api/zone/detect', async (req, res) => {
   try {
     const { lat, lon, phone } = req.body;
     
@@ -854,11 +849,11 @@ app.post('/api/zone/detect', (req, res) => {
       const cleanPhone = String(phone).replace(/\D/g, '');
       if (cleanPhone.length === 10) {
         const waPhone = `web:+91${cleanPhone}`;
-        db.prepare(`
+        (await db.run(`
           UPDATE customers 
           SET delivery_zone = ?, delivery_zone_distance = ? 
           WHERE phone = ?
-        `).run(zone.id, distance, waPhone);
+        `, [zone.id, distance, waPhone]));
       }
     }
     
@@ -883,7 +878,7 @@ app.post('/api/zone/detect', (req, res) => {
 // ===== NOW Plus Membership System (Simple: ₹99/month or ₹999/year) =====
 
 // GET /api/membership/plans - Get membership plans
-app.get('/api/membership/plans', (req, res) => {
+app.get('/api/membership/plans', async (req, res) => {
   try {
     const { phone } = req.query;
     if (!phone) return res.status(400).json({ ok: false, error: 'Phone required' });
@@ -892,7 +887,7 @@ app.get('/api/membership/plans', (req, res) => {
     if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'Invalid phone' });
     
     const waPhone = `web:+91${cleanPhone}`;
-    const customer = db.prepare('SELECT delivery_zone, delivery_zone_distance FROM customers WHERE phone = ?').get(waPhone);
+    const customer = (await db.get('SELECT delivery_zone, delivery_zone_distance FROM customers WHERE phone = ?', [waPhone]));
     
     // Check if within 7km radius of supplier hub (if distance not set, assume eligible)
     const distance = customer?.delivery_zone_distance || 0;
@@ -923,7 +918,7 @@ app.post('/api/membership/purchase', async (req, res) => {
     if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'Invalid phone' });
     
     const waPhone = `web:+91${cleanPhone}`;
-    const customer = db.prepare('SELECT * FROM customers WHERE phone = ?').get(waPhone);
+    const customer = (await db.get('SELECT * FROM customers WHERE phone = ?', [waPhone]));
     if (!customer) return res.status(404).json({ ok: false, error: 'Customer not found' });
     
     // Verify within 7km (skip if distance not yet calculated - user set location)
@@ -954,7 +949,7 @@ app.post('/api/membership/purchase', async (req, res) => {
     if (!keyId || !keySecret) {
       // Fallback: activate directly without payment (for testing)
       const now = new Date().toISOString();
-      db.prepare(`UPDATE customers SET membership_zone = ?, membership_price = ?, delivery_credits = 10, membership_start = ?, is_plus = 1 WHERE phone = ?`).run(planId, plan.price, now, waPhone);
+      (await db.run(`UPDATE customers SET membership_zone = ?, membership_price = ?, delivery_credits = 10, membership_start = ?, is_plus = 1 WHERE phone = ?`, [planId, plan.price, now, waPhone]));
       return res.json({ ok: true, activated: true, message: 'Membership activated (payment gateway not configured)', credits: 10 });
     }
     
@@ -972,7 +967,7 @@ app.post('/api/membership/purchase', async (req, res) => {
 });
 
 // POST /api/membership/verify - Verify Razorpay payment and activate membership
-app.post('/api/membership/verify', (req, res) => {
+app.post('/api/membership/verify', async (req, res) => {
   try {
     const { phone, planId, razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
     const cleanPhone = String(phone || '').replace(/\D/g, '');
@@ -996,11 +991,11 @@ app.post('/api/membership/verify', (req, res) => {
     const plan = plans[planId] || plans.monthly;
     
     const now = new Date().toISOString();
-    db.prepare(`
+    (await db.run(`
       UPDATE customers 
       SET membership_zone = ?, membership_price = ?, delivery_credits = 10, membership_start = ?, is_plus = 1
       WHERE phone = ?
-    `).run(planId, plan.price, now, waPhone);
+    `, [planId, plan.price, now, waPhone]));
     
     console.log(`🎖️ Membership activated: ${planId} for ${cleanPhone} (${razorpay_payment_id})`);
     
@@ -1012,14 +1007,14 @@ app.post('/api/membership/verify', (req, res) => {
 });
 
 // POST /api/membership/wallet-pay - Pay membership using NOW Wallet balance
-app.post('/api/membership/wallet-pay', (req, res) => {
+app.post('/api/membership/wallet-pay', async (req, res) => {
   try {
     const { phone, planId } = req.body || {};
     const cleanPhone = String(phone || '').replace(/\D/g, '');
     if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
     
     const waPhone = `web:+91${cleanPhone}`;
-    const customer = db.prepare('SELECT * FROM customers WHERE phone = ?').get(waPhone);
+    const customer = (await db.get('SELECT * FROM customers WHERE phone = ?', [waPhone]));
     if (!customer) return res.status(404).json({ ok: false, error: 'Customer not found' });
     
     const plans = { monthly: { price: 99, duration: 30 }, yearly: { price: 999, duration: 365 } };
@@ -1040,14 +1035,13 @@ app.post('/api/membership/wallet-pay', (req, res) => {
     
     // Deduct wallet and activate membership (with race condition protection)
     const now = new Date().toISOString();
-    const result = db.prepare(`UPDATE customers SET wallet_balance = wallet_balance - ?, membership_zone = ?, membership_price = ?, delivery_credits = 10, membership_start = ?, is_plus = 1 WHERE phone = ? AND wallet_balance >= ?`)
-      .run(plan.price, planId, plan.price, now, waPhone, plan.price);
+    const result = (await db.run(`UPDATE customers SET wallet_balance = wallet_balance - ?, membership_zone = ?, membership_price = ?, delivery_credits = 10, membership_start = ?, is_plus = 1 WHERE phone = ? AND wallet_balance >= ?`, [plan.price, planId, plan.price, now, waPhone, plan.price]));
     
     if (result.changes === 0) {
       return res.status(400).json({ ok: false, error: 'Insufficient wallet balance. Please refresh and try again.' });
     }
     
-    const updated = db.prepare('SELECT wallet_balance FROM customers WHERE phone = ?').get(waPhone);
+    const updated = (await db.get('SELECT wallet_balance FROM customers WHERE phone = ?', [waPhone]));
     
     console.log(`🎖️ Membership activated via wallet: ${planId} for ${cleanPhone} (₹${plan.price} deducted)`);
     
@@ -1059,7 +1053,7 @@ app.post('/api/membership/wallet-pay', (req, res) => {
 });
 
 // GET /api/membership/status - Get membership status for customer
-app.get('/api/membership/status', (req, res) => {
+app.get('/api/membership/status', async (req, res) => {
   try {
     const { phone } = req.query;
     if (!phone) return res.status(400).json({ ok: false, error: 'Phone required' });
@@ -1068,10 +1062,10 @@ app.get('/api/membership/status', (req, res) => {
     if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'Invalid phone' });
     
     const waPhone = `web:+91${cleanPhone}`;
-    const customer = db.prepare(`
+    const customer = (await db.get(`
       SELECT membership_zone, membership_price, delivery_credits, membership_start
       FROM customers WHERE phone = ?
-    `).get(waPhone);
+    `, [waPhone]));
     
     if (!customer || !customer.membership_zone || !customer.membership_start) {
       return res.json({ ok: true, hasActiveMembership: false });
@@ -1085,7 +1079,7 @@ app.get('/api/membership/status', (req, res) => {
     
     if (daysRemaining === 0) {
       // Expired — deactivate
-      db.prepare('UPDATE customers SET is_plus = 0 WHERE phone = ?').run(waPhone);
+      (await db.run('UPDATE customers SET is_plus = 0 WHERE phone = ?', [waPhone]));
       return res.json({ ok: true, hasActiveMembership: false, expired: true });
     }
     
@@ -1110,38 +1104,34 @@ app.get('/api/membership/status', (req, res) => {
 // Examples:
 //   POST /admin/stock/C1?key=meatpe_admin_123&inStock=false
 //   POST /admin/stock/C1?key=meatpe_admin_123&inStock=true
-app.post('/admin/stock/:code', (req, res) => {
+app.post('/admin/stock/:code', async (req, res) => {
   const code = req.params.code;
   const inStock = String(req.query.inStock || 'true').toLowerCase() !== 'false';
-  const result = setStock(code, inStock);
+  const result = await setStock(code, inStock);
   if (!result.ok) return res.status(404).json(result);
   res.json(result);
 });
 
 // ===== Admin: view current stock state =====
-app.get('/admin/stock', (req, res) => {
+app.get('/admin/stock', async (req, res) => {
   res.json(loadStock());
 });
 
 // ===== Admin: catalog CRUD =====
 
 // Toggle item listing (show/hide from app)
-app.post('/admin/items/:code/listing', (req, res) => {
+app.post('/admin/items/:code/listing', async (req, res) => {
   const code = req.params.code;
   const listed = String(req.query.listed || 'true').toLowerCase() !== 'false';
   
-  // Directly read/write catalog to preserve listed field (bypass validateItem)
-  const fs = require('fs');
-  const path = require('path');
-  const catalogFile = path.join(__dirname, '..', 'data', 'catalog.json');
-  
+  // Preserve listed field (bypass validateItem), persisted to Postgres
   try {
-    const catalog = JSON.parse(fs.readFileSync(catalogFile, 'utf8'));
+    const catalog = getCatalog();
     const idx = catalog.findIndex(i => i.code && i.code.toUpperCase() === code.toUpperCase());
     if (idx === -1) return res.status(404).json({ ok: false, error: 'item not found' });
-    
+
     catalog[idx].listed = listed;
-    fs.writeFileSync(catalogFile, JSON.stringify(catalog, null, 2));
+    await saveCatalogItems(catalog);
     res.json({ ok: true, code, listed });
   } catch(e) {
     res.status(500).json({ ok: false, error: 'Failed to update: ' + e.message });
@@ -1149,69 +1139,69 @@ app.post('/admin/items/:code/listing', (req, res) => {
 });
 
 // List all items (with stock state) — admin only
-app.get('/admin/items', (req, res) => {
+app.get('/admin/items', async (req, res) => {
   res.json({ ok: true, items: catalogWithStock(), categories: VALID_CATEGORIES });
 });
 
 // Suggest next code for a category (e.g. 'chicken' -> 'C9')
-app.get('/admin/items/next-code', (req, res) => {
+app.get('/admin/items/next-code', async (req, res) => {
   const code = suggestNextCode(req.query.cat);
   res.json({ ok: !!code, code: code || null });
 });
 
 // Add new item
-app.post('/admin/items', (req, res) => {
-  const result = addItem(req.body || {});
+app.post('/admin/items', async (req, res) => {
+  const result = await addItem(req.body || {});
   if (!result.ok) return res.status(400).json(result);
   res.json(result);
 });
 
 // Update existing item (price, name, unit, category, img)
-app.put('/admin/items/:code', (req, res) => {
-  const result = updateItem(req.params.code, req.body || {});
+app.put('/admin/items/:code', async (req, res) => {
+  const result = await updateItem(req.params.code, req.body || {});
   if (!result.ok) return res.status(400).json(result);
   res.json(result);
 });
 
 // Delete item
-app.delete('/admin/items/:code', (req, res) => {
-  const result = deleteItem(req.params.code);
+app.delete('/admin/items/:code', async (req, res) => {
+  const result = await deleteItem(req.params.code);
   if (!result.ok) return res.status(404).json(result);
   res.json(result);
 });
 
 // ===== Admin: coupons CRUD =====
-app.get('/admin/coupons', (req, res) => {
+app.get('/admin/coupons', async (req, res) => {
   res.json({ ok: true, coupons: coupons.listAll() });
 });
-app.post('/admin/coupons', (req, res) => {
-  const r = coupons.add(req.body || {});
+app.post('/admin/coupons', async (req, res) => {
+  const r = await coupons.add(req.body || {});
   res.status(r.ok ? 200 : 400).json(r);
 });
-app.put('/admin/coupons/:code', (req, res) => {
-  const r = coupons.update(req.params.code, req.body || {});
+app.put('/admin/coupons/:code', async (req, res) => {
+  const r = await coupons.update(req.params.code, req.body || {});
   res.status(r.ok ? 200 : 400).json(r);
 });
-app.delete('/admin/coupons/:code', (req, res) => {
-  const r = coupons.remove(req.params.code);
+app.delete('/admin/coupons/:code', async (req, res) => {
+  const r = await coupons.remove(req.params.code);
   res.status(r.ok ? 200 : 404).json(r);
 });
 
 // ===== Admin: site settings =====
-app.get('/admin/settings', (req, res) => {
+app.get('/admin/settings', async (req, res) => {
   res.json({ ok: true, settings: settings.get() });
 });
-app.put('/admin/settings', (req, res) => {
-  const result = settings.update(req.body || {});
+app.put('/admin/settings', async (req, res) => {
+  const result = await settings.update(req.body || {});
   res.json(result);
 });
 // Public settings (for frontend rendering)
-app.get('/api/settings', (req, res) => {
+app.get('/api/settings', async (req, res) => {
   res.json(settings.get());
 });
 
 // ===== Admin: list orders =====
-app.get('/admin/orders', (req, res) => {
+app.get('/admin/orders', async (req, res) => {
   const status = req.query.status; // optional filter
   const source = req.query.source; // 'web' | 'whatsapp' | undefined
   const limit = Math.min(parseInt(req.query.limit, 10) || 100, 500); // max 500 per page
@@ -1228,21 +1218,21 @@ app.get('/admin/orders', (req, res) => {
   const whereSql = where.length ? 'WHERE ' + where.join(' AND ') : '';
   
   // Get total count for pagination
-  const countResult = db.prepare(`
+  const countResult = (await db.get(`
     SELECT COUNT(*) as total FROM orders o ${whereSql}
-  `).get(...params);
+  `, [...params]));
   const totalOrders = countResult.total;
   const totalPages = Math.ceil(totalOrders / limit);
   
   // Get paginated orders
-  const rows = db.prepare(`
+  const rows = (await db.all(`
     SELECT o.*, c.name AS customer_name
     FROM orders o LEFT JOIN customers c ON c.phone = o.phone
     ${whereSql}
     ORDER BY o.id DESC LIMIT ? OFFSET ?
-  `).all(...params, limit, actualOffset);
+  `, [...params, limit, actualOffset]));
 
-  const stats = db.prepare(`
+  const stats = (await db.get(`
     SELECT
       COUNT(*) AS total,
       COALESCE(SUM(CASE WHEN status='delivered' THEN total ELSE 0 END),0) AS revenue,
@@ -1256,14 +1246,14 @@ app.get('/admin/orders', (req, res) => {
       SUM(CASE WHEN source='web'      THEN 1 ELSE 0 END) AS source_web,
       SUM(CASE WHEN source='whatsapp' THEN 1 ELSE 0 END) AS source_whatsapp
     FROM orders
-  `).get();
-  const today = db.prepare(`
+  `));
+  const today = (await db.get(`
     SELECT COUNT(*) AS count,
       COALESCE(SUM(CASE WHEN status='delivered' THEN total ELSE 0 END),0) AS revenue,
       COALESCE(SUM(CASE WHEN status IN ('placed','preparing','out_for_delivery') THEN total ELSE 0 END),0) AS pending_amount,
       COALESCE(SUM(CASE WHEN status='cancelled' THEN total ELSE 0 END),0) AS cancelled_amount
     FROM orders WHERE date(created_at) = date('now', 'localtime')
-  `).get();
+  `));
 
   const orders = rows.map(r => ({
     id: r.id,
@@ -1302,23 +1292,21 @@ app.get('/admin/orders', (req, res) => {
 });
 
 // ===== Admin: update order status =====
-app.post('/admin/orders/:id/status', (req, res) => {
+app.post('/admin/orders/:id/status', async (req, res) => {
   const id = parseInt(req.params.id, 10);
   const status = String(req.query.status || '').toLowerCase();
   const allowed = ['placed', 'preparing', 'out_for_delivery', 'delivered', 'cancelled'];
   if (!allowed.includes(status)) return res.status(400).json({ ok: false, error: 'invalid status' });
-  const info = db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(status, id);
+  const info = (await db.run('UPDATE orders SET status = ? WHERE id = ?', [status, id]));
   if (info.changes === 0) return res.status(404).json({ ok: false, error: 'order not found' });
 
   // When admin accepts (marks preparing), auto-broadcast to all riders
   if (status === 'preparing') {
-    try { db.prepare('ALTER TABLE orders ADD COLUMN rider_id TEXT').run(); } catch(e) {}
-    try { db.prepare('ALTER TABLE orders ADD COLUMN delivery_boy TEXT').run(); } catch(e) {}
-    db.prepare('UPDATE orders SET rider_id = ?, delivery_boy = ? WHERE id = ? AND (rider_id IS NULL OR rider_id = "")').run('all', 'all', id);
+    (await db.run('UPDATE orders SET rider_id = ?, delivery_boy = ? WHERE id = ? AND (rider_id IS NULL OR rider_id = \'\')', ['all', 'all', id]));
   }
 
   // Fetch the updated order to notify customer
-  const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(id);
+  const order = (await db.get('SELECT * FROM orders WHERE id = ?', [id]));
   res.json({ ok: true, id, status });
 
   // Notify customer asynchronously
@@ -1328,27 +1316,25 @@ app.post('/admin/orders/:id/status', (req, res) => {
 });
 
 // ===== Admin: assign delivery boy to order =====
-app.post('/admin/orders/:id/assign', (req, res) => {
+app.post('/admin/orders/:id/assign', async (req, res) => {
   const id = parseInt(req.params.id, 10);
   const deliveryBoy = req.query.delivery_boy || '';
   
   // Add columns if not exists
-  try { db.prepare('ALTER TABLE orders ADD COLUMN delivery_boy TEXT').run(); } catch(e) {}
-  try { db.prepare('ALTER TABLE orders ADD COLUMN rider_id TEXT').run(); } catch(e) {}
   
   if (deliveryBoy === 'all' || deliveryBoy === '') {
     // Assign to ALL available riders (first come first serve)
     // Set rider_id to 'all' - all riders will see it
-    db.prepare('UPDATE orders SET delivery_boy = ?, rider_id = ? WHERE id = ?').run('all', 'all', id);
+    (await db.run('UPDATE orders SET delivery_boy = ?, rider_id = ? WHERE id = ?', ['all', 'all', id]));
   } else {
     // Assign to specific rider
-    db.prepare('UPDATE orders SET delivery_boy = ?, rider_id = ? WHERE id = ?').run(deliveryBoy, deliveryBoy, id);
+    (await db.run('UPDATE orders SET delivery_boy = ?, rider_id = ? WHERE id = ?', [deliveryBoy, deliveryBoy, id]));
   }
   res.json({ ok: true, id, delivery_boy: deliveryBoy });
 });
 
 // ===== Admin: list all users =====
-app.get('/admin/users', (req, res) => {
+app.get('/admin/users', async (req, res) => {
   
   // Pagination parameters
   const page = parseInt(req.query.page) || 1;
@@ -1373,12 +1359,12 @@ app.get('/admin/users', (req, res) => {
     FROM customers c
     ${whereClause}
   `;
-  const totalResult = db.prepare(totalQuery).get(...searchParams);
+  const totalResult = (await db.get(totalQuery, [...searchParams]));
   const totalUsers = totalResult.total;
   const totalPages = Math.ceil(totalUsers / limit);
   
   // Get paginated users
-  const users = db.prepare(`
+  const users = (await db.all(`
     SELECT 
       REPLACE(REPLACE(c.phone, 'whatsapp:', ''), 'web:', '') AS clean_phone,
       c.name AS customer_name,
@@ -1393,7 +1379,7 @@ app.get('/admin/users', (req, res) => {
     GROUP BY clean_phone, c.name, c.wallet_balance, c.created_at
     ORDER BY total_orders DESC, last_order_date DESC
     LIMIT ? OFFSET ?
-  `).all(...searchParams, limit, offset);
+  `, [...searchParams, limit, offset]));
 
   const formatted = users.map(u => ({
     phone: u.clean_phone,
@@ -1420,7 +1406,7 @@ app.get('/admin/users', (req, res) => {
 });
 
 // ===== Admin: get user detail =====
-app.get('/admin/users/:phone/detail', (req, res) => {
+app.get('/admin/users/:phone/detail', async (req, res) => {
   
   let phone = req.params.phone.replace(/\D/g, '').slice(-10);
   if (phone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
@@ -1432,16 +1418,16 @@ app.get('/admin/users/:phone/detail', (req, res) => {
   
   try {
     // Find customer record (try web: first, then others)
-    let customer = db.prepare('SELECT * FROM customers WHERE phone = ?').get(webPhone);
-    if (!customer) customer = db.prepare('SELECT * FROM customers WHERE phone = ?').get(waPhone);
-    if (!customer) customer = db.prepare('SELECT * FROM customers WHERE phone LIKE ?').get(`%${phone}%`);
+    let customer = (await db.get('SELECT * FROM customers WHERE phone = ?', [webPhone]));
+    if (!customer) customer = (await db.get('SELECT * FROM customers WHERE phone = ?', [waPhone]));
+    if (!customer) customer = (await db.get('SELECT * FROM customers WHERE phone LIKE ?', [`%${phone}%`]));
     
     // Get ALL orders for this phone (any format)
-    const orders = db.prepare(`
+    const orders = (await db.all(`
       SELECT id, items_json, total, status, created_at, address, payment_method, delivery_fee
       FROM orders WHERE phone IN (?, ?, ?, ?, ?)
       ORDER BY created_at DESC
-    `).all(...phoneVariants);
+    `, [...phoneVariants]));
     
     if (!customer && !orders.length) {
       return res.status(404).json({ ok: false, error: 'user not found' });
@@ -1463,11 +1449,11 @@ app.get('/admin/users/:phone/detail', (req, res) => {
     const topItems = Object.values(itemCounts).sort((a,b) => b.count - a.count).slice(0, 5);
     
     // Reviews (any phone format)
-    const reviews = db.prepare(`
+    const reviews = (await db.all(`
       SELECT id, item_code, rating, comment, delivery_rating, created_at
       FROM reviews WHERE phone IN (?, ?, ?, ?, ?)
       ORDER BY created_at DESC LIMIT 10
-    `).all(...phoneVariants);
+    `, [...phoneVariants]));
     
     const catalogItems = getCatalog();
     const reviewsWithNames = reviews.map(r => {
@@ -1484,12 +1470,12 @@ app.get('/admin/users/:phone/detail', (req, res) => {
     }));
     
     // Addresses - ONLY show saved addresses (user's actively saved addresses)
-    const savedAddresses = db.prepare(`
+    const savedAddresses = (await db.all(`
       SELECT id, tag, address, is_default, created_at 
       FROM saved_addresses 
       WHERE phone IN (?, ?, ?, ?, ?)
       ORDER BY is_default DESC, created_at DESC
-    `).all(...phoneVariants);
+    `, [...phoneVariants]));
     
     // Add order count to each saved address
     const addresses = savedAddresses.map(a => ({
@@ -1525,10 +1511,10 @@ app.get('/admin/users/:phone/detail', (req, res) => {
     }
     
     // Rewards
-    const rewards = db.prepare(`
+    const rewards = (await db.get(`
       SELECT COALESCE(SUM(amount),0) as total FROM rewards 
       WHERE phone IN (?, ?, ?, ?, ?) AND used = 0 AND expires_at > datetime('now')
-    `).get(...phoneVariants);
+    `, [...phoneVariants]));
     
     const userDetail = {
       phone,
@@ -1561,41 +1547,40 @@ app.get('/admin/users/:phone/detail', (req, res) => {
 });
 
 // ===== Admin: block/unblock user =====
-app.post('/admin/users/:phone/block', (req, res) => {
+app.post('/admin/users/:phone/block', async (req, res) => {
   const phone = req.params.phone.replace(/\D/g, '');
   const waPhone = `web:+91${phone}`;
   const block = req.query.block === '1' ? 1 : 0;
-  try { db.prepare('ALTER TABLE customers ADD COLUMN is_blocked INTEGER DEFAULT 0').run(); } catch(e) {}
-  db.prepare('UPDATE customers SET is_blocked = ? WHERE phone = ?').run(block, waPhone);
+  (await db.run('UPDATE customers SET is_blocked = ? WHERE phone = ?', [block, waPhone]));
   res.json({ ok: true, blocked: !!block });
 });
 
 // ===== Admin: delete user account =====
-app.post('/admin/users/:phone/delete', (req, res) => {
+app.post('/admin/users/:phone/delete', async (req, res) => {
   const phone = req.params.phone.replace(/\D/g, '');
   const waPhone = `web:+91${phone}`;
-  db.prepare('DELETE FROM customers WHERE phone = ?').run(waPhone);
-  db.prepare('DELETE FROM reviews WHERE phone = ?').run(waPhone);
-  db.prepare('DELETE FROM saved_addresses WHERE phone = ?').run(waPhone);
+  (await db.run('DELETE FROM customers WHERE phone = ?', [waPhone]));
+  (await db.run('DELETE FROM reviews WHERE phone = ?', [waPhone]));
+  (await db.run('DELETE FROM saved_addresses WHERE phone = ?', [waPhone]));
   res.json({ ok: true, deleted: true });
 });
 
 // ===== Admin: Store Open/Closed Toggle =====
-app.get('/admin/store-status', requireAdmin, (req, res) => {
+app.get('/admin/store-status', requireAdmin, async (req, res) => {
   const settingsData = require('./data/settings').get();
   res.json({ ok: true, open: settingsData.storeOpen !== false });
 });
 
-app.post('/admin/store-status', (req, res) => {
+app.post('/admin/store-status', async (req, res) => {
   const open = req.query.open === '1';
   const settingsMod = require('./data/settings');
-  settingsMod.update({ storeOpen: open });
+  await settingsMod.update({ storeOpen: open });
   console.log(`🏪 Store is now ${open ? 'OPEN' : 'CLOSED'}`);
   res.json({ ok: true, open });
 });
 
 // Public: check if store is open (used by customer app)
-app.get('/api/store-status', (req, res) => {
+app.get('/api/store-status', async (req, res) => {
   const settingsData = require('./data/settings').get();
   const isOpen = settingsData.storeOpen !== false;
   const closedMessage = settingsData.storeClosedMessage || 'We are currently unavailable. Please try again later.';
@@ -1603,10 +1588,10 @@ app.get('/api/store-status', (req, res) => {
 });
 
 // ===== Admin: list all reviews =====
-app.get('/admin/reviews', (req, res) => {
+app.get('/admin/reviews', async (req, res) => {
   
   try {
-    const reviews = db.prepare(`
+    const reviews = (await db.all(`
       SELECT 
         r.id,
         r.order_id,
@@ -1620,7 +1605,7 @@ app.get('/admin/reviews', (req, res) => {
       LEFT JOIN customers c ON c.phone = r.phone
       ORDER BY r.created_at DESC
       LIMIT 100
-    `).all();
+    `));
 
     // Add item names from catalog
     const catalogItems = getCatalog();
@@ -1640,9 +1625,9 @@ app.get('/admin/reviews', (req, res) => {
 });
 
 // ===== Admin: list all returns/refunds =====
-app.get('/admin/returns', (req, res) => {
+app.get('/admin/returns', async (req, res) => {
   
-  const returns = db.prepare(`
+  const returns = (await db.all(`
     SELECT 
       ret.id,
       ret.order_id,
@@ -1663,7 +1648,7 @@ app.get('/admin/returns', (req, res) => {
     LEFT JOIN orders o ON o.id = ret.order_id
     ORDER BY ret.created_at DESC
     LIMIT 100
-  `).all();
+  `));
 
   const formatted = returns.map(r => ({
     ...r,
@@ -1674,7 +1659,7 @@ app.get('/admin/returns', (req, res) => {
 });
 
 // ===== Admin: update return/refund status =====
-app.post('/admin/returns/:id/status', (req, res) => {
+app.post('/admin/returns/:id/status', async (req, res) => {
   
   const id = parseInt(req.params.id, 10);
   const { status, refund_amount, refund_method, admin_note } = req.body || {};
@@ -1704,7 +1689,7 @@ app.post('/admin/returns/:id/status', (req, res) => {
     
     params.push(id);
     
-    const info = db.prepare(`UPDATE returns SET ${updates.join(', ')} WHERE id = ?`).run(...params);
+    const info = (await db.run(`UPDATE returns SET ${updates.join(', ')} WHERE id = ?`, [...params]));
     
     if (info.changes === 0) {
       return res.status(404).json({ ok: false, error: 'return not found' });
@@ -1782,7 +1767,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     console.log(`📦 [VERIFY-OTP] Looking up customer: ${waPhone}`);
     
     // Check if new user
-    let customer = db.prepare('SELECT * FROM customers WHERE phone = ?').get(waPhone);
+    let customer = (await db.get('SELECT * FROM customers WHERE phone = ?', [waPhone]));
     const isNewUser = !customer;
     
     console.log(`👤 [VERIFY-OTP] Customer found:`, isNewUser ? 'NEW USER' : 'EXISTING USER');
@@ -1795,23 +1780,23 @@ app.post('/api/auth/verify-otp', async (req, res) => {
       // Handle referral code for new users
       let referredBy = null;
       if (referralCode) {
-        const referrer = db.prepare('SELECT phone FROM customers WHERE referral_code = ?').get(referralCode);
+        const referrer = (await db.get('SELECT phone FROM customers WHERE referral_code = ?', [referralCode]));
         if (referrer) {
           referredBy = referrer.phone;
           
           // Give ₹20 bonus to new user
           const userReferralCode = `MEET${cleanPhone.slice(-4)}`;
-          db.prepare(`
+          (await db.run(`
             INSERT INTO customers (phone, name, wallet_balance, referred_by, referral_code) 
             VALUES (?, '', 20, ?, ?)
-          `).run(waPhone, referredBy, userReferralCode);
+          `, [waPhone, referredBy, userReferralCode]));
           
           // Give ₹20 bonus to referrer (same as referee)
-          db.prepare(`
+          (await db.run(`
             UPDATE customers 
             SET wallet_balance = wallet_balance + 20 
             WHERE phone = ?
-          `).run(referredBy);
+          `, [referredBy]));
           
           referralBonus = '₹20';
           console.log(`🎁 Referral: ${cleanPhone} used code ${referralCode}, got ₹20. Referrer got ₹20`);
@@ -1822,17 +1807,17 @@ app.post('/api/auth/verify-otp', async (req, res) => {
         // No referral - generate referral code for new user
         console.log(`📝 [VERIFY-OTP] Inserting customer without referral...`);
         const userReferralCode = `MEET${cleanPhone.slice(-4)}`;
-        db.prepare(`INSERT INTO customers (phone, name, referral_code) VALUES (?, '', ?)`).run(waPhone, userReferralCode);
+        (await db.run(`INSERT INTO customers (phone, name, referral_code) VALUES (?, '', ?)`, [waPhone, userReferralCode]));
       }
     } else {
       // Existing user - just update last login
       console.log(`🔄 [VERIFY-OTP] Updating existing customer last login...`);
-      db.prepare(`UPDATE customers SET updated_at = datetime('now') WHERE phone = ?`).run(waPhone);
+      (await db.run(`UPDATE customers SET updated_at = datetime('now') WHERE phone = ?`, [waPhone]));
     }
     
     // Get customer data
     console.log(`📊 [VERIFY-OTP] Fetching final customer data...`);
-    customer = db.prepare('SELECT * FROM customers WHERE phone = ?').get(waPhone);
+    customer = (await db.get('SELECT * FROM customers WHERE phone = ?', [waPhone]));
     
     if (!customer) {
       console.error(`❌ [VERIFY-OTP] Customer not found after insert! Phone: ${waPhone}`);
@@ -1842,7 +1827,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     console.log(`✅ [VERIFY-OTP] Success! Returning customer data...`);
     
     // Create session token for authenticated requests
-    const sessionToken = createSession(`web:+91${cleanPhone}`);
+    const sessionToken = await createSession(`web:+91${cleanPhone}`);
     
     res.json({ 
       ok: true,
@@ -1880,22 +1865,22 @@ app.post('/api/auth/verify-otp', async (req, res) => {
 });
 
 // ===== Customer auth (DISABLED - use /api/auth/verify-otp instead) =====
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   return res.status(410).json({ ok: false, error: 'This endpoint is deprecated. Use OTP login.' });
 });
 
 // ===== Get customer profile - REQUIRES AUTH =====
-app.get('/api/customer/:phone', requireAuth, (req, res) => {
+app.get('/api/customer/:phone', requireAuth, async (req, res) => {
   const cleanPhone = String(req.params.phone).replace(/\D/g, '');
   const waPhone = `web:+91${cleanPhone}`;
   // Verify token belongs to this phone
   if (req.sessionPhone !== waPhone) {
     return res.status(403).json({ ok: false, error: 'Access denied' });
   }
-  const customer = db.prepare('SELECT * FROM customers WHERE phone = ?').get(waPhone);
+  const customer = (await db.get('SELECT * FROM customers WHERE phone = ?', [waPhone]));
   if (!customer) return res.json({ ok: true, customer: { phone: cleanPhone, name: '', wallet: 0, orders: 0, membership_active: false, referral_earnings: 0, referred_count: 0 } });
-  const rewards = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM rewards WHERE phone = ? AND used = 0 AND expires_at > datetime('now')`).get(waPhone);
-  const orderCount = db.prepare('SELECT COUNT(*) as cnt FROM orders WHERE phone = ?').get(waPhone);
+  const rewards = (await db.get(`SELECT COALESCE(SUM(amount),0) as total FROM rewards WHERE phone = ? AND used = 0 AND expires_at > datetime('now')`, [waPhone]));
+  const orderCount = (await db.get('SELECT COUNT(*) as cnt FROM orders WHERE phone = ?', [waPhone]));
   
   // Check if membership is still active (new system: membership_start + duration)
   let isMembershipActive = false;
@@ -1917,10 +1902,10 @@ app.get('/api/customer/:phone', requireAuth, (req, res) => {
   }
   
   // Count successful referrals
-  const referredList = db.prepare(`
+  const referredList = (await db.get(`
     SELECT COALESCE(COUNT(*), 0) as cnt FROM customers 
     WHERE referred_by = ? AND phone IN (SELECT DISTINCT phone FROM orders)
-  `).get(customer.phone);
+  `, [customer.phone]));
   const referralEarnings = (referredList?.cnt || 0) * 100;
   
   res.json({ 
@@ -1940,30 +1925,28 @@ app.get('/api/customer/:phone', requireAuth, (req, res) => {
 });
 
 // ===== Wishlist (server-side sync) - REQUIRES AUTH =====
-app.get('/api/wishlist/:phone', requireAuth, (req, res) => {
+app.get('/api/wishlist/:phone', requireAuth, async (req, res) => {
   const cleanPhone = String(req.params.phone).replace(/\D/g, '').slice(-10);
   if (cleanPhone.length !== 10) return res.json({ ok: true, wishlist: [] });
   const waPhone = `web:+91${cleanPhone}`;
   if (req.sessionPhone !== waPhone) return res.status(403).json({ ok: false, error: 'Access denied' });
-  try { db.prepare('ALTER TABLE customers ADD COLUMN wishlist_json TEXT DEFAULT "[]"').run(); } catch(e) {}
-  const row = db.prepare('SELECT wishlist_json FROM customers WHERE phone = ?').get(waPhone);
+  const row = (await db.get('SELECT wishlist_json FROM customers WHERE phone = ?', [waPhone]));
   const wishlist = row?.wishlist_json ? JSON.parse(row.wishlist_json) : [];
   res.json({ ok: true, wishlist });
 });
 
-app.post('/api/wishlist/sync', requireAuth, (req, res) => {
+app.post('/api/wishlist/sync', requireAuth, async (req, res) => {
   const { phone, wishlist } = req.body || {};
   const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
   if (cleanPhone.length !== 10) return res.status(400).json({ ok: false });
   const waPhone = `web:+91${cleanPhone}`;
   if (req.sessionPhone !== waPhone) return res.status(403).json({ ok: false, error: 'Access denied' });
-  try { db.prepare('ALTER TABLE customers ADD COLUMN wishlist_json TEXT DEFAULT "[]"').run(); } catch(e) {}
-  db.prepare('UPDATE customers SET wishlist_json = ? WHERE phone = ?').run(JSON.stringify(wishlist || []), waPhone);
+  (await db.run('UPDATE customers SET wishlist_json = ? WHERE phone = ?', [JSON.stringify(wishlist || []), waPhone]));
   res.json({ ok: true });
 });
 
 // ===== Delete customer account - REQUIRES AUTH =====
-app.post('/api/customer/delete', requireAuth, (req, res) => {
+app.post('/api/customer/delete', requireAuth, async (req, res) => {
   try {
     const { phone } = req.body || {};
     const cleanPhone = String(phone || '').replace(/\D/g, '');
@@ -1972,15 +1955,15 @@ app.post('/api/customer/delete', requireAuth, (req, res) => {
     // Only allow deleting own account
     if (req.sessionPhone !== waPhone) return res.status(403).json({ ok: false, error: 'Access denied' });
     
-    const customer = db.prepare('SELECT * FROM customers WHERE phone = ?').get(waPhone);
+    const customer = (await db.get('SELECT * FROM customers WHERE phone = ?', [waPhone]));
     if (!customer) return res.status(404).json({ ok: false, error: 'customer not found' });
     
     // Delete customer data
-    db.prepare('DELETE FROM customers WHERE phone = ?').run(waPhone);
-    db.prepare('DELETE FROM orders WHERE phone = ?').run(waPhone);
-    db.prepare('DELETE FROM reviews WHERE phone = ?').run(waPhone);
-    db.prepare('DELETE FROM rewards WHERE phone = ?').run(waPhone);
-    db.prepare('DELETE FROM sessions WHERE phone = ?').run(waPhone);
+    (await db.run('DELETE FROM customers WHERE phone = ?', [waPhone]));
+    (await db.run('DELETE FROM orders WHERE phone = ?', [waPhone]));
+    (await db.run('DELETE FROM reviews WHERE phone = ?', [waPhone]));
+    (await db.run('DELETE FROM rewards WHERE phone = ?', [waPhone]));
+    (await db.run('DELETE FROM sessions WHERE phone = ?', [waPhone]));
     
     console.log(`🗑️ Account deleted: ${cleanPhone}`);
     res.json({ ok: true, message: 'Account deleted successfully' });
@@ -1991,17 +1974,17 @@ app.post('/api/customer/delete', requireAuth, (req, res) => {
 });
 
 // ===== Get customer orders - REQUIRES AUTH =====
-app.get('/api/orders/:phone', requireAuth, (req, res) => {
+app.get('/api/orders/:phone', requireAuth, async (req, res) => {
   const cleanPhone = String(req.params.phone).replace(/\D/g, '');
   const webPhone = `web:+91${cleanPhone}`;
   // Verify token belongs to this phone
   if (req.sessionPhone !== webPhone) return res.status(403).json({ ok: false, error: 'Access denied' });
   // Check both prefixes for backward compatibility
   const waPhone = `whatsapp:+91${cleanPhone}`;
-  const orders = db.prepare(`
+  const orders = (await db.all(`
     SELECT * FROM orders WHERE phone IN (?, ?)
     ORDER BY id DESC LIMIT 20
-  `).all(webPhone, waPhone);
+  `, [webPhone, waPhone]));
   
   // Enrich with rider name from settings
   const settings = require('./data/settings').get();
@@ -2030,7 +2013,7 @@ app.get('/api/orders/:phone', requireAuth, (req, res) => {
 });
 
 // ===== Use wallet balance - REQUIRES AUTH =====
-app.post('/api/wallet/use', requireAuth, (req, res) => {
+app.post('/api/wallet/use', requireAuth, async (req, res) => {
   const { phone, amount } = req.body || {};
   const cleanPhone = String(phone || '').replace(/\D/g, '');
   if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
@@ -2038,24 +2021,23 @@ app.post('/api/wallet/use', requireAuth, (req, res) => {
   if (req.sessionPhone !== waPhone) return res.status(403).json({ ok: false, error: 'Access denied' });
   const deduct = Math.max(0, parseInt(amount, 10) || 0); // Prevent negative
   if (deduct <= 0) return res.status(400).json({ ok: false, error: 'invalid amount' });
-  const customer = db.prepare('SELECT * FROM customers WHERE phone = ?').get(waPhone);
+  const customer = (await db.get('SELECT * FROM customers WHERE phone = ?', [waPhone]));
   if (!customer) return res.status(404).json({ ok: false, error: 'customer not found' });
   if ((customer.wallet_balance || 0) < deduct) return res.status(400).json({ ok: false, error: 'insufficient wallet balance' });
   
   // Use WHERE clause with balance check to prevent race condition
-  const result = db.prepare('UPDATE customers SET wallet_balance = wallet_balance - ? WHERE phone = ? AND wallet_balance >= ?')
-    .run(deduct, waPhone, deduct);
+  const result = (await db.run('UPDATE customers SET wallet_balance = wallet_balance - ? WHERE phone = ? AND wallet_balance >= ?', [deduct, waPhone, deduct]));
   
   if (result.changes === 0) {
     return res.status(400).json({ ok: false, error: 'insufficient wallet balance' });
   }
   
-  const updated = db.prepare('SELECT wallet_balance FROM customers WHERE phone = ?').get(waPhone);
+  const updated = (await db.get('SELECT wallet_balance FROM customers WHERE phone = ?', [waPhone]));
   res.json({ ok: true, deducted: deduct, remaining: updated.wallet_balance });
 });
 
 // ===== Health (still works at /health) =====
-app.get('/health', (req, res) => {
+app.get('/health', async (req, res) => {
   res.send('🥩 MeatPe bot is running.');
 });
 
@@ -2063,7 +2045,7 @@ app.get('/health', (req, res) => {
 // Configure in Twilio Console → WhatsApp Sandbox → "When a message comes in":
 //   POST https://<your-domain>/webhook/whatsapp
 // Disable by setting WHATSAPP_BOT_ENABLED=off in .env
-app.post('/webhook/whatsapp', (req, res) => {
+app.post('/webhook/whatsapp', async (req, res) => {
   if (String(process.env.WHATSAPP_BOT_ENABLED || 'on').toLowerCase() === 'off') {
     res.set('Content-Type', 'text/xml');
     return res.send(twimlReply('Hi! For orders, please visit our website or message us on +91 76175 55488.'));
@@ -2071,7 +2053,7 @@ app.post('/webhook/whatsapp', (req, res) => {
   try {
     const from = req.body.From;        // "whatsapp:+91..."
     const body = req.body.Body || '';
-    const reply = handleMessage({ from, body });
+    const reply = await handleMessage({ from, body });
     res.set('Content-Type', 'text/xml');
     res.send(twimlReply(reply));
 
@@ -2099,32 +2081,23 @@ app.post('/admin/ig-post', requireAdmin, async (req, res) => {
   }
 });
 
-// ===== Auto-post schedule =====
+// ===== Cron jobs (named functions; scheduled in EC2 mode at the bottom,
+// exposed as /api/cron/<job> for Vercel Cron) =====
 // Daily 11:00 AM IST (= 05:30 UTC) — change as you wish
-if (process.env.IG_ACCESS_TOKEN && process.env.IG_USER_ID) {
-  cron.schedule('30 5 * * *', async () => {
-    try {
-      const r = await postRandomSample();
-      console.log('🕚 Auto-posted:', r);
-    } catch (e) {
-      console.error('Auto-post failed:', e.response?.data || e.message);
-    }
-  });
-  console.log('📅 IG auto-post scheduled (11:00 AM IST daily)');
+async function igPostCronJob() {
+  if (!process.env.IG_ACCESS_TOKEN || !process.env.IG_USER_ID) {
+    return { skipped: 'IG not configured' };
+  }
+  const r = await postRandomSample();
+  console.log('🕚 Auto-posted:', r);
+  return r;
 }
 
-// ===== Database Backup Schedule =====
-// Automatic backups every 6 hours
 const { createBackup } = require('./db/backup');
-cron.schedule('0 0 * * *', () => {
+async function backupCronJob() {
   console.log('🔄 Running scheduled backup...');
-  try {
-    createBackup();
-  } catch (error) {
-    console.error('❌ Scheduled backup failed:', error.message);
-  }
-});
-console.log('📦 Auto-backup scheduled (daily at 00:00)');
+  return createBackup();
+}
 
 // ===== Location debug (temp) =====
 app.get('/api/location/debug', async (req, res) => {
@@ -2235,7 +2208,7 @@ app.get('/api/location/reverse', async (req, res) => {
 });
 
 // GET /admin/customers?key=X - list all customers with order count + wallet (with pagination)
-app.get('/admin/customers', requireAdmin, (req, res) => {
+app.get('/admin/customers', requireAdmin, async (req, res) => {
   const limit = Math.min(parseInt(req.query.limit, 10) || 100, 500);
   const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
   const page = Math.max(1, parseInt(req.query.page, 10) || 1);
@@ -2250,7 +2223,7 @@ app.get('/admin/customers', requireAdmin, (req, res) => {
     ? `SELECT COUNT(DISTINCT c.phone) as total FROM customers c WHERE c.phone LIKE ? ESCAPE '\\' OR c.name LIKE ? ESCAPE '\\'`
     : `SELECT COUNT(*) as total FROM customers`;
   const countParams = search ? [`%${escapedSearch}%`, `%${escapedSearch}%`] : [];
-  const countResult = db.prepare(countSql).get(...countParams);
+  const countResult = (await db.get(countSql, [...countParams]));
   const totalCustomers = countResult.total;
   const totalPages = Math.ceil(totalCustomers / limit);
   
@@ -2265,7 +2238,7 @@ app.get('/admin/customers', requireAdmin, (req, res) => {
     GROUP BY c.phone
     ORDER BY last_order DESC LIMIT ? OFFSET ?`;
   const params = search ? [`%${escapedSearch}%`, `%${escapedSearch}%`, limit, actualOffset] : [limit, actualOffset];
-  const customers = db.prepare(sql).all(...params);
+  const customers = (await db.all(sql, [...params]));
   
   res.json({ 
     ok: true, 
@@ -2283,7 +2256,7 @@ app.get('/admin/customers', requireAdmin, (req, res) => {
 });
 
 // PUT /admin/customers/:phone/wallet?key=X - add/set wallet balance
-app.put('/admin/customers/:phone/wallet', requireAdmin, (req, res) => {
+app.put('/admin/customers/:phone/wallet', requireAdmin, async (req, res) => {
   const phone = decodeURIComponent(req.params.phone);
   const { amount, action } = req.body || {}; // action: 'add' | 'set'
   const val = parseInt(amount, 10) || 0;
@@ -2291,73 +2264,74 @@ app.put('/admin/customers/:phone/wallet', requireAdmin, (req, res) => {
   if (action === 'add') {
     // Prevent adding negative amounts (use 'set' for deduction if needed)
     const safeVal = Math.max(0, val);
-    db.prepare('UPDATE customers SET wallet_balance = wallet_balance + ? WHERE phone = ?').run(safeVal, phone);
+    (await db.run('UPDATE customers SET wallet_balance = wallet_balance + ? WHERE phone = ?', [safeVal, phone]));
   } else {
     // Set to specific value, but don't allow negative balance
     const safeVal = Math.max(0, val);
-    db.prepare('UPDATE customers SET wallet_balance = ? WHERE phone = ?').run(safeVal, phone);
+    (await db.run('UPDATE customers SET wallet_balance = ? WHERE phone = ?', [safeVal, phone]));
   }
-  const c = db.prepare('SELECT wallet_balance FROM customers WHERE phone = ?').get(phone);
+  const c = (await db.get('SELECT wallet_balance FROM customers WHERE phone = ?', [phone]));
   res.json({ ok: true, wallet: c ? c.wallet_balance : 0 });
 });
 
 // GET /admin/analytics?key=X - comprehensive analytics
-app.get('/admin/analytics', (req, res) => {
+app.get('/admin/analytics', async (req, res) => {
   
   // Revenue by day (last 30 days)
-  const daily = db.prepare(`
+  const daily = (await db.all(`
     SELECT date(created_at, 'localtime') as day,
     COUNT(*) as orders, COALESCE(SUM(total),0) as revenue
     FROM orders WHERE status != 'cancelled'
     AND created_at >= datetime('now', '-30 days')
     GROUP BY day ORDER BY day ASC
-  `).all();
-  const allOrders = db.prepare(`SELECT items_json FROM orders WHERE status != 'cancelled'`).all();
+  `));
+  const allOrders = (await db.all(`SELECT items_json FROM orders WHERE status != 'cancelled'`));
   const itemSales = {};
   for (const o of allOrders) { try { JSON.parse(o.items_json||'[]').forEach(i => { if (!itemSales[i.name]) itemSales[i.name]={qty:0,revenue:0}; itemSales[i.name].qty+=i.qty; itemSales[i.name].revenue+=i.price*i.qty; }); } catch(e){} }
   const topItems = Object.entries(itemSales).map(([name,d])=>({name,...d})).sort((a,b)=>b.revenue-a.revenue).slice(0,10);
-  const byHour = db.prepare(`SELECT strftime('%H', created_at, 'localtime') as hour, COUNT(*) as count FROM orders GROUP BY hour ORDER BY hour`).all();
-  const summary = db.prepare(`SELECT COUNT(*) as total_orders, COALESCE(SUM(CASE WHEN status!='cancelled' THEN total ELSE 0 END),0) as total_revenue, COUNT(DISTINCT phone) as unique_customers, COALESCE(AVG(CASE WHEN status!='cancelled' THEN total END),0) as avg_order_value FROM orders`).get();
-  const thisWeek = db.prepare(`SELECT COUNT(*) as orders, COALESCE(SUM(total),0) as revenue FROM orders WHERE status!='cancelled' AND created_at >= datetime('now', '-7 days')`).get();
-  const lastWeek = db.prepare(`SELECT COUNT(*) as orders, COALESCE(SUM(total),0) as revenue FROM orders WHERE status!='cancelled' AND created_at BETWEEN datetime('now', '-14 days') AND datetime('now', '-7 days')`).get();
+  const byHour = (await db.all(`SELECT strftime('%H', created_at, 'localtime') as hour, COUNT(*) as count FROM orders GROUP BY hour ORDER BY hour`));
+  const summary = (await db.get(`SELECT COUNT(*) as total_orders, COALESCE(SUM(CASE WHEN status!='cancelled' THEN total ELSE 0 END),0) as total_revenue, COUNT(DISTINCT phone) as unique_customers, COALESCE(AVG(CASE WHEN status!='cancelled' THEN total END),0) as avg_order_value FROM orders`));
+  const thisWeek = (await db.get(`SELECT COUNT(*) as orders, COALESCE(SUM(total),0) as revenue FROM orders WHERE status!='cancelled' AND created_at >= datetime('now', '-7 days')`));
+  const lastWeek = (await db.get(`SELECT COUNT(*) as orders, COALESCE(SUM(total),0) as revenue FROM orders WHERE status!='cancelled' AND created_at BETWEEN datetime('now', '-14 days') AND datetime('now', '-7 days')`));
   res.json({ ok: true, daily, topItems, byHour, summary, thisWeek, lastWeek });
 });
 
 // GET /admin/dashboard?key=X - live dashboard data
-app.get('/admin/dashboard', (req, res) => {
+app.get('/admin/dashboard', async (req, res) => {
   
   try {
     // Order counts by status
-    const statusCounts = db.prepare(`
+    const statusCounts = (await db.all(`
       SELECT status, COUNT(*) as count FROM orders GROUP BY status
-    `).all();
+    `));
     const counts = { placed: 0, preparing: 0, out_for_delivery: 0, delivered: 0, cancelled: 0 };
     statusCounts.forEach(r => { counts[r.status] = r.count; });
     
     // Today's stats
-    const today = db.prepare(`
+    const today = (await db.get(`
       SELECT COUNT(*) as orders, COALESCE(SUM(total),0) as revenue
       FROM orders WHERE date(created_at, 'localtime') = date('now', 'localtime') AND status != 'cancelled'
-    `).get();
+    `));
     
     // Total stats
-    const total = db.prepare(`
+    const total = (await db.get(`
       SELECT COUNT(*) as orders, COALESCE(SUM(CASE WHEN status!='cancelled' THEN total ELSE 0 END),0) as revenue,
       COUNT(DISTINCT phone) as customers
       FROM orders
-    `).get();
+    `));
     
     // Recent orders (last 10)
-    const recent = db.prepare(`
+    const recent = (await db.all(`
       SELECT id, phone, total, status, payment_method, created_at, address
       FROM orders ORDER BY id DESC LIMIT 10
-    `).all().map(o => {
-      const customer = db.prepare('SELECT name FROM customers WHERE phone = ?').get(o.phone);
+    `));
+    const recentWithNames = await Promise.all(recent.map(async (o) => {
+      const customer = (await db.get('SELECT name FROM customers WHERE phone = ?', [o.phone]));
       return { ...o, name: customer?.name || 'Guest' };
-    });
+    }));
     
     // Top 5 products (last 7 days)
-    const recentOrders = db.prepare(`SELECT items_json FROM orders WHERE status!='cancelled' AND created_at >= datetime('now', '-7 days')`).all();
+    const recentOrders = (await db.all(`SELECT items_json FROM orders WHERE status!='cancelled' AND created_at >= datetime('now', '-7 days')`));
     const itemSales = {};
     recentOrders.forEach(o => {
       try {
@@ -2372,13 +2346,13 @@ app.get('/admin/dashboard', (req, res) => {
     
     // Pending tickets (safe - table may not exist)
     let pendingTickets = 0;
-    try { pendingTickets = db.prepare(`SELECT COUNT(*) as count FROM support_tickets WHERE status = 'open'`).get()?.count || 0; } catch(e) {}
+    try { pendingTickets = (await db.get(`SELECT COUNT(*) as count FROM support_tickets WHERE status = 'open'`))?.count || 0; } catch(e) {}
     
     // Unread chats (safe)
     let unreadChats = 0;
-    try { unreadChats = db.prepare(`SELECT COUNT(DISTINCT phone) as count FROM chat_messages WHERE sender = 'user' AND created_at >= datetime('now', '-1 day')`).get()?.count || 0; } catch(e) {}
+    try { unreadChats = (await db.get(`SELECT COUNT(DISTINCT phone) as count FROM chat_messages WHERE sender = 'user' AND created_at >= datetime('now', '-1 day')`))?.count || 0; } catch(e) {}
 
-    res.json({ ok: true, counts, today, total, recent, topProducts, pendingTickets, unreadChats });
+    res.json({ ok: true, counts, today, total, recent: recentWithNames, topProducts, pendingTickets, unreadChats });
   } catch(e) {
     console.error('Dashboard error:', e.message);
     res.status(500).json({ ok: false, error: 'Dashboard load failed: ' + e.message });
@@ -2388,25 +2362,10 @@ app.get('/admin/dashboard', (req, res) => {
 // ===== Returns & Refunds =====
 
 // DB table created in init.js — adding via ALTER if not exists
-try {
-  db.exec(`CREATE TABLE IF NOT EXISTS returns (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    order_id     INTEGER NOT NULL,
-    phone        TEXT NOT NULL,
-    reason       TEXT NOT NULL,
-    description  TEXT,
-    items_json   TEXT,
-    status       TEXT DEFAULT 'requested',
-    refund_amount INTEGER DEFAULT 0,
-    refund_method TEXT,
-    admin_note   TEXT,
-    created_at   TEXT DEFAULT CURRENT_TIMESTAMP,
-    updated_at   TEXT DEFAULT CURRENT_TIMESTAMP
-  )`);
-} catch(e) { console.warn('returns table:', e.message); }
+
 
 // POST /api/returns — customer submits return request
-app.post('/api/returns', (req, res) => {
+app.post('/api/returns', async (req, res) => {
   const { phone, order_id, reason, description, items } = req.body || {};
   const cleanPhone = String(phone || '').replace(/\D/g, '');
   if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
@@ -2416,60 +2375,58 @@ app.post('/api/returns', (req, res) => {
   const waPhone = `whatsapp:+91${cleanPhone}`;
 
   // Verify order belongs to customer (both phone formats)
-  const order = db.prepare('SELECT * FROM orders WHERE id = ? AND (phone = ? OR phone = ?)').get(order_id, webPhone, waPhone);
+  const order = (await db.get('SELECT * FROM orders WHERE id = ? AND (phone = ? OR phone = ?)', [order_id, webPhone, waPhone]));
   if (!order) return res.status(404).json({ ok: false, error: 'Order not found' });
   if (order.status === 'cancelled') return res.status(400).json({ ok: false, error: 'Cannot return a cancelled order' });
 
   // Check if return already exists
-  const existing = db.prepare('SELECT id FROM returns WHERE order_id = ? AND (phone = ? OR phone = ?)').get(order_id, webPhone, waPhone);
+  const existing = (await db.get('SELECT id FROM returns WHERE order_id = ? AND (phone = ? OR phone = ?)', [order_id, webPhone, waPhone]));
   if (existing) return res.status(400).json({ ok: false, error: 'Return request already submitted for this order' });
 
-  const info = db.prepare(`INSERT INTO returns (order_id, phone, reason, description, items_json) VALUES (?, ?, ?, ?, ?)`)
-    .run(order_id, webPhone, reason.trim(), (description || '').trim(), JSON.stringify(items || []));
+  const info = (await db.run(`INSERT INTO returns (order_id, phone, reason, description, items_json) VALUES (?, ?, ?, ?, ?)`, [order_id, webPhone, reason.trim(), (description || '').trim(), JSON.stringify(items || [])]));
   res.json({ ok: true, id: info.lastInsertRowid });
 });
 
 // GET /api/returns/:phone — customer's return requests
-app.get('/api/returns/:phone', (req, res) => {
+app.get('/api/returns/:phone', async (req, res) => {
   const cleanPhone = String(req.params.phone).replace(/\D/g, '');
   const waPhone = `web:+91${cleanPhone}`;
-  const returns = db.prepare('SELECT * FROM returns WHERE phone = ? ORDER BY id DESC').all(waPhone);
+  const returns = (await db.all('SELECT * FROM returns WHERE phone = ? ORDER BY id DESC', [waPhone]));
   res.json({ ok: true, returns });
 });
 
 // GET /admin/returns?key=X — list all returns
-app.get('/admin/returns', (req, res) => {
+app.get('/admin/returns', async (req, res) => {
   const status = req.query.status || '';
-  const rows = db.prepare(`
+  const rows = (await db.all(`
     SELECT r.*, c.name as customer_name, o.total as order_total
     FROM returns r
     LEFT JOIN customers c ON c.phone = r.phone
     LEFT JOIN orders o ON o.id = r.order_id
     ${status ? 'WHERE r.status = ?' : ''}
     ORDER BY r.id DESC LIMIT 100
-  `).all(...(status ? [status] : []));
-  const stats = db.prepare(`SELECT
+  `, [...(status ? [status] : [])]));
+  const stats = (await db.get(`SELECT
     COUNT(*) as total,
     SUM(CASE WHEN status='requested' THEN 1 ELSE 0 END) as requested,
     SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) as approved,
     SUM(CASE WHEN status='refunded' THEN 1 ELSE 0 END) as refunded,
     SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) as rejected,
     COALESCE(SUM(CASE WHEN status='refunded' THEN refund_amount ELSE 0 END),0) as total_refunded
-  FROM returns`).get();
+  FROM returns`));
   res.json({ ok: true, returns: rows, stats });
 });
 
 // PUT /admin/returns/:id?key=X — update return status
-app.put('/admin/returns/:id', (req, res) => {
+app.put('/admin/returns/:id', async (req, res) => {
   const { status, refund_amount, refund_method, admin_note } = req.body || {};
   const allowed = ['requested', 'approved', 'rejected', 'refunded', 'processing'];
   if (!allowed.includes(status)) return res.status(400).json({ ok: false, error: 'invalid status' });
-  db.prepare(`UPDATE returns SET status=?, refund_amount=?, refund_method=?, admin_note=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`)
-    .run(status, refund_amount || 0, refund_method || '', admin_note || '', req.params.id);
+  (await db.run(`UPDATE returns SET status=?, refund_amount=?, refund_method=?, admin_note=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, [status, refund_amount || 0, refund_method || '', admin_note || '', req.params.id]));
   // If refunded — add to customer wallet
   if (status === 'refunded' && refund_amount > 0) {
-    const ret = db.prepare('SELECT phone FROM returns WHERE id=?').get(req.params.id);
-    if (ret) db.prepare('UPDATE customers SET wallet_balance = wallet_balance + ? WHERE phone = ?').run(refund_amount, ret.phone);
+    const ret = (await db.get('SELECT phone FROM returns WHERE id=?', [req.params.id]));
+    if (ret) (await db.run('UPDATE customers SET wallet_balance = wallet_balance + ? WHERE phone = ?', [refund_amount, ret.phone]));
   }
   res.json({ ok: true });
 });
@@ -2477,7 +2434,7 @@ app.put('/admin/returns/:id', (req, res) => {
 // ===== Inventory Management =====
 
 // GET /admin/inventory?key=X — full inventory with stock levels
-app.get('/admin/inventory', (req, res) => {
+app.get('/admin/inventory', async (req, res) => {
   const { outOfStock } = loadStock();
   const catalog = getCatalog();
   const oosUpper = outOfStock.map(c => c.toUpperCase());
@@ -2499,11 +2456,11 @@ app.get('/admin/inventory', (req, res) => {
 });
 
 // POST /admin/inventory/:code?key=X — update stock qty + low stock flag
-app.post('/admin/inventory/:code', (req, res) => {
+app.post('/admin/inventory/:code', async (req, res) => {
   const { inStock, lowStock, stockQty, sku } = req.body || {};
   const code = req.params.code;
   // Update stock state
-  if (typeof inStock === 'boolean') setStock(code, inStock);
+  if (typeof inStock === 'boolean') await setStock(code, inStock);
   // Update catalog item with extra inventory fields
   const catalog = getCatalog();
   const idx = catalog.findIndex(i => i.code.toUpperCase() === code.toUpperCase());
@@ -2511,16 +2468,13 @@ app.post('/admin/inventory/:code', (req, res) => {
   if (typeof lowStock === 'boolean') catalog[idx].lowStock = lowStock;
   if (stockQty !== undefined) catalog[idx].stockQty = parseInt(stockQty) || null;
   if (sku) catalog[idx].sku = sku.trim();
-  // Write back
-  const fs = require('fs');
-  const path = require('path');
-  const catalogFile = path.join(__dirname, '..', 'data', 'catalog.json');
-  fs.writeFileSync(catalogFile, JSON.stringify(catalog, null, 2));
+  // Write back to Postgres
+  await saveCatalogItems(catalog);
   res.json({ ok: true, code });
 });
 
 // GET /admin/inventory/alerts?key=X — low stock + out of stock alerts
-app.get('/admin/inventory/alerts', (req, res) => {
+app.get('/admin/inventory/alerts', async (req, res) => {
   const { outOfStock } = loadStock();
   const catalog = getCatalog();
   const oosUpper = outOfStock.map(c => c.toUpperCase());
@@ -2538,7 +2492,7 @@ app.get('/admin/inventory/alerts', (req, res) => {
 // ===== Reviews & Ratings =====
 
 // POST /api/reviews — submit review (customer)
-app.post('/api/reviews', (req, res) => {
+app.post('/api/reviews', async (req, res) => {
   const { phone, order_id, item_code, rating, comment, delivery_rating } = req.body || {};
   const cleanPhone = String(phone || '').replace(/\D/g, '');
   if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
@@ -2553,197 +2507,102 @@ app.post('/api/reviews', (req, res) => {
 
   // Verify order belongs to customer (check both phone formats)
   if (order_id) {
-    const order = db.prepare('SELECT * FROM orders WHERE id = ? AND (phone = ? OR phone = ?)').get(order_id, webPhone, waPhone);
+    const order = (await db.get('SELECT * FROM orders WHERE id = ? AND (phone = ? OR phone = ?)', [order_id, webPhone, waPhone]));
     if (!order) return res.status(404).json({ ok: false, error: 'Order not found' });
     if (order.status === 'cancelled') return res.status(400).json({ ok: false, error: 'Cannot review a cancelled order' });
-    const existing = db.prepare('SELECT id FROM reviews WHERE order_id = ? AND item_code = ? AND (phone = ? OR phone = ?)').get(order_id, item_code, webPhone, waPhone);
+    const existing = (await db.get('SELECT id FROM reviews WHERE order_id = ? AND item_code = ? AND (phone = ? OR phone = ?)', [order_id, item_code, webPhone, waPhone]));
     if (existing) return res.status(400).json({ ok: false, error: 'Already reviewed' });
   }
 
   // Add delivery_rating column if not exists
-  try { db.prepare('ALTER TABLE reviews ADD COLUMN delivery_rating INTEGER').run(); } catch(e) {}
 
-  const info = db.prepare(`INSERT INTO reviews (order_id, phone, item_code, rating, comment, delivery_rating, status) VALUES (?, ?, ?, ?, ?, ?, 'approved')`)
-    .run(order_id || null, webPhone, item_code, r, (comment || '').trim().slice(0, 500), delRating);
+  const info = (await db.run(`INSERT INTO reviews (order_id, phone, item_code, rating, comment, delivery_rating, status) VALUES (?, ?, ?, ?, ?, ?, 'approved')`, [order_id || null, webPhone, item_code, r, (comment || '').trim().slice(0, 500), delRating]));
   res.json({ ok: true, id: info.lastInsertRowid });
 });
 
 // GET /api/reviews/user/:phone — get user's submitted reviews
-app.get('/api/reviews/user/:phone', (req, res) => {
+app.get('/api/reviews/user/:phone', async (req, res) => {
   const cleanPhone = String(req.params.phone).replace(/\D/g, '');
   if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
   const webPhone = `web:+91${cleanPhone}`;
   const waPhone = `whatsapp:+91${cleanPhone}`;
   
-  const reviews = db.prepare(`
+  const reviews = (await db.all(`
     SELECT r.id, r.order_id, r.item_code, r.rating, r.comment, r.delivery_rating, r.created_at, r.status
     FROM reviews r
     WHERE r.phone IN (?, ?)
     ORDER BY r.created_at DESC LIMIT 50
-  `).all(webPhone, waPhone);
+  `, [webPhone, waPhone]));
   
   res.json({ ok: true, reviews });
 });
 
 // GET /api/reviews/:item_code — public reviews for a product
-app.get('/api/reviews/:item_code', (req, res) => {
-  const rows = db.prepare(`
+app.get('/api/reviews/:item_code', async (req, res) => {
+  const rows = (await db.all(`
     SELECT r.id, r.rating, r.comment, r.created_at, c.name as customer_name
     FROM reviews r LEFT JOIN customers c ON c.phone = r.phone
     WHERE r.item_code = ? AND r.status = 'approved'
     ORDER BY r.created_at DESC LIMIT 20
-  `).all(req.params.item_code);
-  const stats = db.prepare(`SELECT COUNT(*) as count, ROUND(AVG(rating),1) as avg FROM reviews WHERE item_code = ? AND status = 'approved'`).get(req.params.item_code);
+  `, [req.params.item_code]));
+  const stats = (await db.get(`SELECT COUNT(*) as count, ROUND(AVG(rating),1) as avg FROM reviews WHERE item_code = ? AND status = 'approved'`, [req.params.item_code]));
   res.json({ ok: true, reviews: rows, stats });
 });
 
 // GET /api/reviews/check/:phone/:order_id — check which items user already reviewed
-app.get('/api/reviews/check/:phone/:order_id', (req, res) => {
+app.get('/api/reviews/check/:phone/:order_id', async (req, res) => {
   const cleanPhone = String(req.params.phone || '').replace(/\D/g, '');
   if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
   const webPhone = `web:+91${cleanPhone}`;
   const waPhone = `whatsapp:+91${cleanPhone}`;
   const orderId = parseInt(req.params.order_id, 10);
   
-  const reviewedItems = db.prepare(`
+  const reviewedItems = (await db.all(`
     SELECT DISTINCT item_code FROM reviews 
     WHERE order_id = ? AND (phone = ? OR phone = ?)
-  `).all(orderId, webPhone, waPhone).map(r => r.item_code);
+  `, [orderId, webPhone, waPhone])).map(r => r.item_code);
   
   res.json({ ok: true, reviewed: reviewedItems });
 });
 
 // GET /admin/reviews?key=X — list all reviews (admin)
-app.get('/admin/reviews', (req, res) => {
+app.get('/admin/reviews', async (req, res) => {
   const status = req.query.status || '';
-  const rows = db.prepare(`
+  const rows = (await db.all(`
     SELECT r.*, c.name as customer_name
     FROM reviews r LEFT JOIN customers c ON c.phone = r.phone
     ${status ? 'WHERE r.status = ?' : ''}
     ORDER BY r.created_at DESC LIMIT 200
-  `).all(...(status ? [status] : []));
+  `, [...(status ? [status] : [])]));
   res.json({ ok: true, reviews: rows });
 });
 
 // PUT /admin/reviews/:id?key=X — approve/reject/delete
-app.put('/admin/reviews/:id', (req, res) => {
+app.put('/admin/reviews/:id', async (req, res) => {
   const { status } = req.body || {};
   const allowed = ['approved', 'rejected', 'pending'];
   if (!allowed.includes(status)) return res.status(400).json({ ok: false, error: 'invalid status' });
-  db.prepare('UPDATE reviews SET status = ? WHERE id = ?').run(status, req.params.id);
+  (await db.run('UPDATE reviews SET status = ? WHERE id = ?', [status, req.params.id]));
   res.json({ ok: true });
 });
 
-app.delete('/admin/reviews/:id', (req, res) => {
-  db.prepare('DELETE FROM reviews WHERE id = ?').run(req.params.id);
+app.delete('/admin/reviews/:id', async (req, res) => {
+  (await db.run('DELETE FROM reviews WHERE id = ?', [req.params.id]));
   res.json({ ok: true });
 });
 
 // ===== SUBSCRIPTIONS (Recurring Orders) =====
 
 // Create subscriptions table if not exists
-try {
-  db.exec(`CREATE TABLE IF NOT EXISTS subscriptions (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    phone            TEXT NOT NULL,
-    name             TEXT,
-    address          TEXT,
-    items_json       TEXT NOT NULL,
-    frequency        TEXT NOT NULL,
-    next_delivery    TEXT,
-    status           TEXT DEFAULT 'active',
-    total_price      INTEGER NOT NULL,
-    cycles_remaining INTEGER,
-    notes            TEXT,
-    created_at       TEXT DEFAULT CURRENT_TIMESTAMP,
-    updated_at       TEXT DEFAULT CURRENT_TIMESTAMP,
-    UNIQUE(phone, id)
-  )`);
-  db.exec(`CREATE TABLE IF NOT EXISTS subscription_orders (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    subscription_id  INTEGER NOT NULL,
-    order_id         INTEGER,
-    scheduled_date   TEXT,
-    status           TEXT DEFAULT 'scheduled',
-    created_at       TEXT DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY(subscription_id) REFERENCES subscriptions(id),
-    FOREIGN KEY(order_id) REFERENCES orders(id)
-  )`);
-} catch(e) { console.warn('subscriptions table:', e.message); }
+
 
 // ===== NOTIFICATIONS SYSTEM =====
 
 // Create notifications table if not exists
-try {
-  db.exec(`CREATE TABLE IF NOT EXISTS notifications (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    phone        TEXT NOT NULL,
-    type         TEXT NOT NULL,
-    channel      TEXT DEFAULT 'whatsapp',
-    subject      TEXT,
-    message      TEXT NOT NULL,
-    status       TEXT DEFAULT 'pending',
-    sent_at      TEXT,
-    error        TEXT,
-    created_at   TEXT DEFAULT CURRENT_TIMESTAMP
-  )`);
-  db.exec(`CREATE TABLE IF NOT EXISTS notification_templates (
-    id       INTEGER PRIMARY KEY AUTOINCREMENT,
-    name     TEXT UNIQUE NOT NULL,
-    subject  TEXT,
-    body     TEXT NOT NULL,
-    channels TEXT,
-    active   BOOLEAN DEFAULT 1,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-  )`);
-} catch(e) { console.warn('notifications table:', e.message); }
 
-// Initialize default notification templates
-function initNotificationTemplates() {
-  const templates = [
-    {
-      name: 'order_placed',
-      subject: 'Order Confirmed',
-      body: '✅ *Order Confirmed!* — {SHOP_NAME}\n\nOrder #{ORDER_ID}\nTotal: ₹{TOTAL}\nETA: ~30 minutes 🛵\n\n📍 Delivery to:\n{ADDRESS}\n\nThank you for ordering!',
-      channels: 'whatsapp,email'
-    },
-    {
-      name: 'order_preparing',
-      subject: 'Order Preparing',
-      body: '👨‍🍳 *Your order is being prepared* — {SHOP_NAME}\n\nOrder #{ORDER_ID}\nWe\'re cleaning + cutting your meat fresh right now.',
-      channels: 'whatsapp,sms'
-    },
-    {
-      name: 'order_out_for_delivery',
-      subject: 'Out for Delivery',
-      body: '🛵 *Out for delivery!* — {SHOP_NAME}\n\nOrder #{ORDER_ID}\nYour fresh meat is on the way. ETA: {ETA} minutes.\n\nTotal: ₹{TOTAL}',
-      channels: 'whatsapp,sms'
-    },
-    {
-      name: 'order_delivered',
-      subject: 'Order Delivered',
-      body: '✅ *Order Delivered* — {SHOP_NAME}\n\nOrder #{ORDER_ID}\nThank you for ordering! Enjoy your fresh meat 🥩\n\nIf any issue, reply within 2 hours with a photo.',
-      channels: 'whatsapp,email,sms'
-    },
-    {
-      name: 'order_cancelled',
-      subject: 'Order Cancelled',
-      body: '❌ *Order Cancelled* — {SHOP_NAME}\n\nOrder #{ORDER_ID}\nYour order has been cancelled. Refund will be processed shortly.',
-      channels: 'whatsapp,email'
-    }
-  ];
-  
-  for (const tpl of templates) {
-    try {
-      db.prepare(`INSERT OR IGNORE INTO notification_templates (name, subject, body, channels, active) VALUES (?, ?, ?, ?, 1)`)
-        .run(tpl.name, tpl.subject, tpl.body, tpl.channels);
-    } catch (e) {
-      // Template already exists
-    }
-  }
-}
 
-initNotificationTemplates();
+
+
 
 // Helper: Send notification through multiple channels
 async function sendNotificationViaChannels(phone, template, variables = {}, channels = ['whatsapp']) {
@@ -2796,7 +2655,7 @@ async function sendNotificationViaChannels(phone, template, variables = {}, chan
 }
 
 // POST /api/notifications/subscribe — subscribe for notifications
-app.post('/api/notifications/subscribe', (req, res) => {
+app.post('/api/notifications/subscribe', async (req, res) => {
   try {
     const { phone, email, channels } = req.body || {};
     const cleanPhone = String(phone || '').replace(/\D/g, '');
@@ -2805,10 +2664,10 @@ app.post('/api/notifications/subscribe', (req, res) => {
     const waPhone = `web:+91${cleanPhone}`;
     const validChannels = channels || ['whatsapp'];
     
-    db.prepare(`
+    (await db.run(`
       INSERT INTO customers (phone, email) VALUES (?, ?)
       ON CONFLICT(phone) DO UPDATE SET email = COALESCE(excluded.email, email)
-    `).run(waPhone, email || null);
+    `, [waPhone, email || null]));
     
     res.json({ ok: true, message: 'Subscribed to notifications', channels: validChannels });
   } catch (e) {
@@ -2818,7 +2677,7 @@ app.post('/api/notifications/subscribe', (req, res) => {
 });
 
 // POST /api/notifications/test — test notification (with admin key)
-app.post('/api/notifications/test', (req, res) => {
+app.post('/api/notifications/test', async (req, res) => {
   try {
     const { phone, message, channel = 'whatsapp' } = req.body || {};
     const cleanPhone = String(phone || '').replace(/\D/g, '');
@@ -2839,16 +2698,16 @@ app.post('/api/notifications/test', (req, res) => {
 });
 
 // GET /api/notifications/:phone — get notification history
-app.get('/api/notifications/:phone', (req, res) => {
+app.get('/api/notifications/:phone', async (req, res) => {
   try {
     const cleanPhone = String(req.params.phone).replace(/\D/g, '');
     const limit = Math.min(parseInt(req.query.limit, 10) || 50, 200);
     const waPhone = `web:+91${cleanPhone}`;
     
-    const notifications = db.prepare(`
+    const notifications = (await db.all(`
       SELECT * FROM notifications WHERE phone = ?
       ORDER BY created_at DESC LIMIT ?
-    `).all(waPhone, limit);
+    `, [waPhone, limit]));
     
     res.json({ ok: true, notifications });
   } catch (e) {
@@ -2858,7 +2717,7 @@ app.get('/api/notifications/:phone', (req, res) => {
 });
 
 // GET /admin/notifications?key=X — list all notifications (admin)
-app.get('/admin/notifications', (req, res) => {
+app.get('/admin/notifications', async (req, res) => {
   try {
     const status = req.query.status || '';
     const type = req.query.type || '';
@@ -2870,19 +2729,19 @@ app.get('/admin/notifications', (req, res) => {
     if (type) { where.push('type = ?'); params.push(type); }
     
     const whereSql = where.length ? 'WHERE ' + where.join(' AND ') : '';
-    const notifications = db.prepare(`
+    const notifications = (await db.all(`
       SELECT * FROM notifications ${whereSql}
       ORDER BY created_at DESC LIMIT ?
-    `).all(...params, limit);
+    `, [...params, limit]));
     
-    const stats = db.prepare(`
+    const stats = (await db.get(`
       SELECT
         COUNT(*) as total,
         SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END) as sent,
         SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) as pending,
         SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) as failed
       FROM notifications
-    `).get();
+    `));
     
     res.json({ ok: true, notifications, stats });
   } catch (e) {
@@ -2892,9 +2751,9 @@ app.get('/admin/notifications', (req, res) => {
 });
 
 // GET /admin/notification-templates?key=X — list templates
-app.get('/admin/notification-templates', (req, res) => {
+app.get('/admin/notification-templates', async (req, res) => {
   try {
-    const templates = db.prepare('SELECT * FROM notification_templates ORDER BY name').all();
+    const templates = (await db.all('SELECT * FROM notification_templates ORDER BY name'));
     res.json({ ok: true, templates });
   } catch (e) {
     console.error('get templates error:', e);
@@ -2903,7 +2762,7 @@ app.get('/admin/notification-templates', (req, res) => {
 });
 
 // PUT /admin/notification-templates/:id?key=X — update template
-app.put('/admin/notification-templates/:id', (req, res) => {
+app.put('/admin/notification-templates/:id', async (req, res) => {
   try {
     const { subject, body, channels, active } = req.body || {};
     const id = parseInt(req.params.id, 10);
@@ -2918,7 +2777,7 @@ app.put('/admin/notification-templates/:id', (req, res) => {
     if (updates.length === 0) return res.status(400).json({ ok: false, error: 'no updates provided' });
     
     values.push(id);
-    db.prepare(`UPDATE notification_templates SET ${updates.join(', ')} WHERE id = ?`).run(...values);
+    (await db.run(`UPDATE notification_templates SET ${updates.join(', ')} WHERE id = ?`, [...values]));
     res.json({ ok: true });
   } catch (e) {
     console.error('update template error:', e);
@@ -2927,7 +2786,7 @@ app.put('/admin/notification-templates/:id', (req, res) => {
 });
 
 // Webhook support: POST /api/webhooks/notify — custom webhook notifications
-app.post('/api/webhooks/notify', (req, res) => {
+app.post('/api/webhooks/notify', async (req, res) => {
   try {
     const { phone, event, data, signature } = req.body || {};
     
@@ -2947,10 +2806,10 @@ app.post('/api/webhooks/notify', (req, res) => {
     const waPhone = `web:+91${cleanPhone}`;
     const message = data?.message || `Event: ${event}`;
     
-    db.prepare(`
+    (await db.run(`
       INSERT INTO notifications (phone, type, channel, message, status)
       VALUES (?, ?, 'webhook', ?, 'sent')
-    `).run(waPhone, event || 'webhook', message);
+    `, [waPhone, event || 'webhook', message]));
     
     res.json({ ok: true, message: 'Webhook notification logged' });
   } catch (e) {
@@ -2962,59 +2821,10 @@ app.post('/api/webhooks/notify', (req, res) => {
 // ===== VENDOR/SELLER MANAGEMENT =====
 
 // Create vendors table
-try {
-  db.exec(`CREATE TABLE IF NOT EXISTS vendors (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    phone            TEXT UNIQUE NOT NULL,
-    name             TEXT NOT NULL,
-    business_name    TEXT NOT NULL,
-    email            TEXT,
-    address          TEXT,
-    city             TEXT,
-    state            TEXT,
-    gst_number       TEXT,
-    bank_account     TEXT,
-    bank_ifsc        TEXT,
-    commission_rate  REAL DEFAULT 0.15,
-    status           TEXT DEFAULT 'pending',
-    document_urls    TEXT,
-    verified_at      TEXT,
-    created_at       TEXT DEFAULT CURRENT_TIMESTAMP,
-    updated_at       TEXT DEFAULT CURRENT_TIMESTAMP
-  )`);
-  db.exec(`CREATE TABLE IF NOT EXISTS vendor_products (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    vendor_id      INTEGER NOT NULL,
-    code           TEXT NOT NULL,
-    name           TEXT NOT NULL,
-    description    TEXT,
-    price          INTEGER NOT NULL,
-    unit           TEXT DEFAULT 'kg',
-    category       TEXT,
-    image_urls     TEXT,
-    status         TEXT DEFAULT 'active',
-    created_at     TEXT DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY(vendor_id) REFERENCES vendors(id)
-  )`);
-  db.exec(`CREATE TABLE IF NOT EXISTS vendor_payouts (
-    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    vendor_id        INTEGER NOT NULL,
-    period_start     TEXT NOT NULL,
-    period_end       TEXT NOT NULL,
-    orders_count     INTEGER DEFAULT 0,
-    gross_amount     INTEGER DEFAULT 0,
-    commission_amount INTEGER DEFAULT 0,
-    net_amount       INTEGER DEFAULT 0,
-    status           TEXT DEFAULT 'pending',
-    payout_date      TEXT,
-    notes            TEXT,
-    created_at       TEXT DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY(vendor_id) REFERENCES vendors(id)
-  )`);
-} catch(e) { console.warn('vendors table:', e.message); }
+
 
 // POST /api/vendors/register — register new vendor
-app.post('/api/vendors/register', (req, res) => {
+app.post('/api/vendors/register', async (req, res) => {
   try {
     const { phone, name, businessName, email, gst } = req.body || {};
     const cleanPhone = String(phone || '').replace(/\D/g, '');
@@ -3022,10 +2832,10 @@ app.post('/api/vendors/register', (req, res) => {
     if (!name || !businessName) return res.status(400).json({ ok: false, error: 'name and businessName required' });
     
     const waPhone = `vendor:+91${cleanPhone}`;
-    const info = db.prepare(`
+    const info = (await db.run(`
       INSERT INTO vendors (phone, name, business_name, email, gst_number, status)
       VALUES (?, ?, ?, ?, ?, 'pending')
-    `).run(waPhone, name.trim(), businessName.trim(), email || null, gst || null);
+    `, [waPhone, name.trim(), businessName.trim(), email || null, gst || null]));
     
     res.json({ ok: true, vendor_id: info.lastInsertRowid, status: 'pending', message: 'Registration submitted. Admin review required.' });
   } catch (e) {
@@ -3038,10 +2848,10 @@ app.post('/api/vendors/register', (req, res) => {
 });
 
 // GET /api/vendors/:id — get vendor details
-app.get('/api/vendors/:id', (req, res) => {
+app.get('/api/vendors/:id', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
-    const vendor = db.prepare('SELECT * FROM vendors WHERE id = ?').get(id);
+    const vendor = (await db.get('SELECT * FROM vendors WHERE id = ?', [id]));
     if (!vendor) return res.status(404).json({ ok: false, error: 'vendor not found' });
     
     // Don't expose sensitive data publicly
@@ -3061,13 +2871,13 @@ app.get('/api/vendors/:id', (req, res) => {
 });
 
 // PUT /api/vendors/:id — vendor updates own profile
-app.put('/api/vendors/:id', (req, res) => {
+app.put('/api/vendors/:id', async (req, res) => {
   try {
     const { phone, address, city, state, bankAccount, bankIfsc } = req.body || {};
     const cleanPhone = String(phone || '').replace(/\D/g, '');
     const id = parseInt(req.params.id, 10);
     
-    const vendor = db.prepare('SELECT * FROM vendors WHERE id = ?').get(id);
+    const vendor = (await db.get('SELECT * FROM vendors WHERE id = ?', [id]));
     if (!vendor) return res.status(404).json({ ok: false, error: 'vendor not found' });
     
     // Verify ownership by phone
@@ -3086,7 +2896,7 @@ app.put('/api/vendors/:id', (req, res) => {
     if (updates.length > 0) {
       updates.push('updated_at = CURRENT_TIMESTAMP');
       values.push(id);
-      db.prepare(`UPDATE vendors SET ${updates.join(', ')} WHERE id = ?`).run(...values);
+      (await db.run(`UPDATE vendors SET ${updates.join(', ')} WHERE id = ?`, [...values]));
     }
     
     res.json({ ok: true });
@@ -3097,13 +2907,13 @@ app.put('/api/vendors/:id', (req, res) => {
 });
 
 // GET /admin/vendors?key=X — list all vendors (admin)
-app.get('/admin/vendors', (req, res) => {
+app.get('/admin/vendors', async (req, res) => {
   try {
     const status = req.query.status || '';
     const limit = Math.min(parseInt(req.query.limit, 10) || 100, 500);
     
-    let sql = 'SELECT v.*, COUNT(DISTINCT o.id) as order_count FROM vendors v LEFT JOIN vendor_products vp ON vp.vendor_id = v.id LEFT JOIN orders o ON o.id IN (SELECT id FROM orders WHERE items_json LIKE ?) GROUP BY v.id';
-    let params = ['%' + v.id + '%'];
+    let sql;
+    let params;
     
     if (status) {
       sql = 'SELECT v.* FROM vendors v WHERE v.status = ? ORDER BY v.created_at DESC LIMIT ?';
@@ -3113,16 +2923,16 @@ app.get('/admin/vendors', (req, res) => {
       params = [limit];
     }
     
-    const vendors = db.prepare(sql).all(...params);
+    const vendors = (await db.all(sql, [...params]));
     
-    const stats = db.prepare(`
+    const stats = (await db.get(`
       SELECT
         COUNT(*) as total,
         SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) as approved,
         SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) as pending,
         SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) as rejected
       FROM vendors
-    `).get();
+    `));
     
     res.json({ ok: true, vendors, stats });
   } catch (e) {
@@ -3132,11 +2942,10 @@ app.get('/admin/vendors', (req, res) => {
 });
 
 // POST /admin/vendors/:id/approve?key=X — approve vendor
-app.post('/admin/vendors/:id/approve', (req, res) => {
+app.post('/admin/vendors/:id/approve', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
-    db.prepare('UPDATE vendors SET status = ?, verified_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-      .run('approved', id);
+    (await db.run('UPDATE vendors SET status = ?, verified_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?', ['approved', id]));
     res.json({ ok: true });
   } catch (e) {
     console.error('approve vendor error:', e);
@@ -3145,12 +2954,11 @@ app.post('/admin/vendors/:id/approve', (req, res) => {
 });
 
 // POST /admin/vendors/:id/reject?key=X — reject vendor
-app.post('/admin/vendors/:id/reject', (req, res) => {
+app.post('/admin/vendors/:id/reject', async (req, res) => {
   try {
     const { reason } = req.body || {};
     const id = parseInt(req.params.id, 10);
-    db.prepare('UPDATE vendors SET status = ?, notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-      .run('rejected', reason || null, id);
+    (await db.run('UPDATE vendors SET status = ?, notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', ['rejected', reason || null, id]));
     res.json({ ok: true });
   } catch (e) {
     console.error('reject vendor error:', e);
@@ -3159,13 +2967,13 @@ app.post('/admin/vendors/:id/reject', (req, res) => {
 });
 
 // GET /api/vendors/:id/orders — get vendor's orders
-app.get('/api/vendors/:id/orders', (req, res) => {
+app.get('/api/vendors/:id/orders', async (req, res) => {
   try {
     const vendorId = parseInt(req.params.id, 10);
     const limit = Math.min(parseInt(req.query.limit, 10) || 50, 200);
     
     // Get vendor's products
-    const products = db.prepare('SELECT code FROM vendor_products WHERE vendor_id = ?').all(vendorId);
+    const products = (await db.all('SELECT code FROM vendor_products WHERE vendor_id = ?', [vendorId]));
     const productCodes = products.map(p => p.code);
     
     if (!productCodes.length) {
@@ -3173,7 +2981,7 @@ app.get('/api/vendors/:id/orders', (req, res) => {
     }
     
     // Find orders containing vendor's products
-    const allOrders = db.prepare('SELECT * FROM orders ORDER BY id DESC LIMIT ?').all(limit);
+    const allOrders = (await db.all('SELECT * FROM orders ORDER BY id DESC LIMIT ?', [limit]));
     const vendorOrders = allOrders.filter(o => {
       const items = JSON.parse(o.items_json || '[]');
       return items.some(i => productCodes.includes(i.code));
@@ -3187,18 +2995,18 @@ app.get('/api/vendors/:id/orders', (req, res) => {
 });
 
 // GET /api/vendors/:id/analytics — vendor analytics
-app.get('/api/vendors/:id/analytics', (req, res) => {
+app.get('/api/vendors/:id/analytics', async (req, res) => {
   try {
     const vendorId = parseInt(req.params.id, 10);
     
     // Get vendor's products
-    const products = db.prepare('SELECT * FROM vendor_products WHERE vendor_id = ?').all(vendorId);
+    const products = (await db.all('SELECT * FROM vendor_products WHERE vendor_id = ?', [vendorId]));
     const productCodes = products.map(p => p.code);
     
     // Calculate revenue from vendor products
     let totalRevenue = 0;
     let totalOrders = 0;
-    const allOrders = db.prepare('SELECT * FROM orders WHERE status = ?').all('delivered');
+    const allOrders = (await db.all('SELECT * FROM orders WHERE status = ?', ['delivered']));
     
     for (const order of allOrders) {
       const items = JSON.parse(order.items_json || '[]');
@@ -3226,7 +3034,7 @@ app.get('/api/vendors/:id/analytics', (req, res) => {
 });
 
 // GET /admin/vendor-payouts?key=X — list all vendor payouts
-app.get('/admin/vendor-payouts', (req, res) => {
+app.get('/admin/vendor-payouts', async (req, res) => {
   try {
     const status = req.query.status || '';
     let sql = 'SELECT vp.*, v.name as vendor_name FROM vendor_payouts vp LEFT JOIN vendors v ON v.id = vp.vendor_id';
@@ -3238,16 +3046,16 @@ app.get('/admin/vendor-payouts', (req, res) => {
     }
     sql += ' ORDER BY vp.created_at DESC LIMIT 100';
     
-    const payouts = db.prepare(sql).all(...params);
+    const payouts = (await db.all(sql, [...params]));
     
-    const stats = db.prepare(`
+    const stats = (await db.get(`
       SELECT
         COUNT(*) as total,
         SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) as pending,
         SUM(CASE WHEN status='processed' THEN 1 ELSE 0 END) as processed,
         COALESCE(SUM(CASE WHEN status='pending' THEN net_amount ELSE 0 END),0) as pending_amount
       FROM vendor_payouts
-    `).get();
+    `));
     
     res.json({ ok: true, payouts, stats });
   } catch (e) {
@@ -3257,11 +3065,10 @@ app.get('/admin/vendor-payouts', (req, res) => {
 });
 
 // POST /admin/vendor-payouts/:id/process?key=X — mark payout as processed
-app.post('/admin/vendor-payouts/:id/process', (req, res) => {
+app.post('/admin/vendor-payouts/:id/process', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
-    db.prepare('UPDATE vendor_payouts SET status = ?, payout_date = CURRENT_TIMESTAMP WHERE id = ?')
-      .run('processed', id);
+    (await db.run('UPDATE vendor_payouts SET status = ?, payout_date = CURRENT_TIMESTAMP WHERE id = ?', ['processed', id]));
     res.json({ ok: true });
   } catch (e) {
     console.error('process payout error:', e);
@@ -3272,18 +3079,17 @@ app.post('/admin/vendor-payouts/:id/process', (req, res) => {
 // ===== MOBILE APP APIs =====
 
 // POST /api/mobile/login — quick mobile login
-app.post('/api/mobile/login', (req, res) => {
+app.post('/api/mobile/login', async (req, res) => {
   try {
     const { phone, name, deviceId } = req.body || {};
     const cleanPhone = String(phone || '').replace(/\D/g, '');
     if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
     
     const waPhone = `app:+91${cleanPhone}`;
-    db.prepare(`INSERT INTO customers (phone, name) VALUES (?, ?) ON CONFLICT(phone) DO UPDATE SET name = COALESCE(excluded.name, name)`)
-      .run(waPhone, name || null);
+    (await db.run(`INSERT INTO customers (phone, name) VALUES (?, ?) ON CONFLICT(phone) DO UPDATE SET name = COALESCE(excluded.name, name)`, [waPhone, name || null]));
     
-    const customer = db.prepare('SELECT * FROM customers WHERE phone = ?').get(waPhone);
-    const rewards = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM rewards WHERE phone = ? AND used = 0 AND expires_at > datetime('now')`).get(waPhone);
+    const customer = (await db.get('SELECT * FROM customers WHERE phone = ?', [waPhone]));
+    const rewards = (await db.get(`SELECT COALESCE(SUM(amount),0) as total FROM rewards WHERE phone = ? AND used = 0 AND expires_at > datetime('now')`, [waPhone]));
     
     res.json({ ok: true, customer: { phone: cleanPhone, name: customer.name || '', wallet: customer.wallet_balance || 0, rewards: rewards.total || 0 }, deviceId });
   } catch (e) {
@@ -3293,7 +3099,7 @@ app.post('/api/mobile/login', (req, res) => {
 });
 
 // GET /api/mobile/home — home feed for mobile app
-app.get('/api/mobile/home', (req, res) => {
+app.get('/api/mobile/home', async (req, res) => {
   try {
     const lat = parseFloat(req.query.lat);
     const lon = parseFloat(req.query.lon);
@@ -3308,11 +3114,11 @@ app.get('/api/mobile/home', (req, res) => {
     }
     
     // Get trending (most ordered in last 7 days)
-    const allOrders = db.prepare(`
+    const allOrders = (await db.all(`
       SELECT items_json FROM orders 
       WHERE status = 'delivered' 
       AND created_at >= datetime('now', '-7 days')
-    `).all();
+    `));
     
     const itemFreq = {};
     for (const o of allOrders) {
@@ -3355,7 +3161,7 @@ app.get('/api/mobile/home', (req, res) => {
 });
 
 // GET /api/mobile/search — mobile search with filters
-app.get('/api/mobile/search', (req, res) => {
+app.get('/api/mobile/search', async (req, res) => {
   try {
     const q = (req.query.q || '').toLowerCase();
     const cat = (req.query.cat || '').toLowerCase();
@@ -3390,7 +3196,7 @@ app.get('/api/mobile/search', (req, res) => {
 });
 
 // POST /api/mobile/cart/validate — validate cart before checkout
-app.post('/api/mobile/cart/validate', (req, res) => {
+app.post('/api/mobile/cart/validate', async (req, res) => {
   try {
     const { items, couponCode } = req.body || {};
     if (!Array.isArray(items) || !items.length) {
@@ -3447,7 +3253,7 @@ app.post('/api/mobile/cart/validate', (req, res) => {
 });
 
 // POST /api/mobile/checkout — quick checkout for mobile
-app.post('/api/mobile/checkout', (req, res) => {
+app.post('/api/mobile/checkout', async (req, res) => {
   try {
     const { phone, name, address, items, couponCode, paymentMethod, lat, lon } = req.body || {};
     const cleanPhone = String(phone || '').replace(/\D/g, '');
@@ -3486,13 +3292,12 @@ app.post('/api/mobile/checkout', (req, res) => {
     const total = Math.max(0, subtotal - couponDiscount + delivery);
     
     const waPhone = `app:+91${cleanPhone}`;
-    db.prepare(`INSERT INTO customers (phone, name, address) VALUES (?, ?, ?) ON CONFLICT(phone) DO UPDATE SET name = excluded.name, address = excluded.address`)
-      .run(waPhone, name || 'Mobile User', address);
+    (await db.run(`INSERT INTO customers (phone, name, address) VALUES (?, ?, ?) ON CONFLICT(phone) DO UPDATE SET name = excluded.name, address = excluded.address`, [waPhone, name || 'Mobile User', address]));
     
-    const orderInfo = db.prepare(`
+    const orderInfo = (await db.run(`
       INSERT INTO orders (phone, items_json, subtotal, delivery_fee, total, address, source)
       VALUES (?, ?, ?, ?, ?, ?, 'mobile_app')
-    `).run(waPhone, JSON.stringify(cleanItems), subtotal, delivery, total, address);
+    `, [waPhone, JSON.stringify(cleanItems), subtotal, delivery, total, address]));
     
     const orderId = orderInfo.lastInsertRowid;
     
@@ -3520,7 +3325,7 @@ app.post('/api/mobile/checkout', (req, res) => {
 });
 
 // POST /api/subscriptions — create subscription
-app.post('/api/subscriptions', (req, res) => {
+app.post('/api/subscriptions', async (req, res) => {
   try {
     const { phone, name, address, items, frequency, cyclesRemaining, notes } = req.body || {};
     const cleanPhone = String(phone || '').replace(/\D/g, '');
@@ -3553,11 +3358,10 @@ app.post('/api/subscriptions', (req, res) => {
       case 'monthly': nextDate.setMonth(nextDate.getMonth() + 1); break;
     }
     
-    const info = db.prepare(`
+    const info = (await db.run(`
       INSERT INTO subscriptions (phone, name, address, items_json, frequency, next_delivery, total_price, cycles_remaining, notes)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      waPhone,
+    `, [waPhone,
       name || 'Regular Customer',
       address || '',
       JSON.stringify(cleanItems),
@@ -3565,8 +3369,7 @@ app.post('/api/subscriptions', (req, res) => {
       nextDate.toISOString().split('T')[0],
       total,
       cyclesRemaining || null,
-      (notes || '').trim()
-    );
+      (notes || '').trim()]));
     
     res.json({ ok: true, id: info.lastInsertRowid, nextDelivery: nextDate.toISOString().split('T')[0], total });
   } catch (e) {
@@ -3576,13 +3379,13 @@ app.post('/api/subscriptions', (req, res) => {
 });
 
 // GET /api/subscriptions/:phone — list customer's subscriptions
-app.get('/api/subscriptions/:phone', (req, res) => {
+app.get('/api/subscriptions/:phone', async (req, res) => {
   try {
     const cleanPhone = String(req.params.phone).replace(/\D/g, '');
     const waPhone = `web:+91${cleanPhone}`;
-    const subs = db.prepare(`
+    const subs = (await db.all(`
       SELECT * FROM subscriptions WHERE phone = ? ORDER BY id DESC
-    `).all(waPhone);
+    `, [waPhone]));
     res.json({ 
       ok: true, 
       subscriptions: subs.map(s => ({
@@ -3597,7 +3400,7 @@ app.get('/api/subscriptions/:phone', (req, res) => {
 });
 
 // PUT /api/subscriptions/:id — update subscription (pause, resume, modify items)
-app.put('/api/subscriptions/:id', (req, res) => {
+app.put('/api/subscriptions/:id', async (req, res) => {
   try {
     const { phone, status, items, notes, frequency, cyclesRemaining } = req.body || {};
     const cleanPhone = String(phone || '').replace(/\D/g, '');
@@ -3605,7 +3408,7 @@ app.put('/api/subscriptions/:id', (req, res) => {
     const id = parseInt(req.params.id, 10);
     
     // Verify ownership
-    const sub = db.prepare('SELECT * FROM subscriptions WHERE id = ? AND phone = ?').get(id, waPhone);
+    const sub = (await db.get('SELECT * FROM subscriptions WHERE id = ? AND phone = ?', [id, waPhone]));
     if (!sub) return res.status(404).json({ ok: false, error: 'subscription not found' });
     
     const updates = [];
@@ -3648,7 +3451,7 @@ app.put('/api/subscriptions/:id', (req, res) => {
     updates.push('updated_at = CURRENT_TIMESTAMP');
     values.push(id);
     
-    db.prepare(`UPDATE subscriptions SET ${updates.join(', ')} WHERE id = ?`).run(...values);
+    (await db.run(`UPDATE subscriptions SET ${updates.join(', ')} WHERE id = ?`, [...values]));
     res.json({ ok: true });
   } catch (e) {
     console.error('subscription update error:', e);
@@ -3657,17 +3460,17 @@ app.put('/api/subscriptions/:id', (req, res) => {
 });
 
 // POST /api/subscriptions/:id/cancel — cancel subscription
-app.post('/api/subscriptions/:id/cancel', (req, res) => {
+app.post('/api/subscriptions/:id/cancel', async (req, res) => {
   try {
     const { phone } = req.body || {};
     const cleanPhone = String(phone || '').replace(/\D/g, '');
     const waPhone = `web:+91${cleanPhone}`;
     const id = parseInt(req.params.id, 10);
     
-    const sub = db.prepare('SELECT * FROM subscriptions WHERE id = ? AND phone = ?').get(id, waPhone);
+    const sub = (await db.get('SELECT * FROM subscriptions WHERE id = ? AND phone = ?', [id, waPhone]));
     if (!sub) return res.status(404).json({ ok: false, error: 'subscription not found' });
     
-    db.prepare('UPDATE subscriptions SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run('cancelled', id);
+    (await db.run('UPDATE subscriptions SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', ['cancelled', id]));
     res.json({ ok: true });
   } catch (e) {
     console.error('subscription cancel error:', e);
@@ -3676,7 +3479,7 @@ app.post('/api/subscriptions/:id/cancel', (req, res) => {
 });
 
 // GET /admin/subscriptions?key=X — list all subscriptions (admin)
-app.get('/admin/subscriptions', (req, res) => {
+app.get('/admin/subscriptions', async (req, res) => {
   try {
     const status = req.query.status || '';
     let sql = `SELECT s.*, c.name as customer_name FROM subscriptions s
@@ -3685,9 +3488,9 @@ app.get('/admin/subscriptions', (req, res) => {
       sql += ` WHERE s.status = ?`;
     }
     sql += ` ORDER BY s.id DESC LIMIT 100`;
-    const subs = db.prepare(sql).all(...(status ? [status] : []));
+    const subs = (await db.all(sql, [...(status ? [status] : [])]));
     
-    const stats = db.prepare(`
+    const stats = (await db.get(`
       SELECT
         COUNT(*) as total,
         SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) as active,
@@ -3695,7 +3498,7 @@ app.get('/admin/subscriptions', (req, res) => {
         SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END) as cancelled,
         COALESCE(SUM(total_price),0) as total_mrr
       FROM subscriptions WHERE status = 'active'
-    `).get();
+    `));
     
     res.json({ 
       ok: true, 
@@ -3709,16 +3512,16 @@ app.get('/admin/subscriptions', (req, res) => {
 });
 
 // Cron job: Auto-generate orders from active subscriptions
-cron.schedule('0 6 * * *', async () => {
+async function subscriptionCronJob() {
   console.log('🔄 [SUBSCRIPTION CRON] Processing recurring orders...');
   try {
     const today = new Date().toISOString().split('T')[0];
-    const dueSubscriptions = db.prepare(`
+    const dueSubscriptions = (await db.all(`
       SELECT * FROM subscriptions 
       WHERE status = 'active' 
       AND next_delivery <= ?
       AND (cycles_remaining IS NULL OR cycles_remaining > 0)
-    `).all(today);
+    `, [today]));
     
     for (const sub of dueSubscriptions) {
       // Create order from subscription
@@ -3731,18 +3534,18 @@ cron.schedule('0 6 * * *', async () => {
       const delivery = sub.total_price >= free ? 0 : (sub.total_price < lowBelow ? feeLow : feeMid);
       const total = Math.max(0, sub.total_price + delivery);
       
-      const orderInfo = db.prepare(`
+      const orderInfo = (await db.run(`
         INSERT INTO orders (phone, items_json, subtotal, delivery_fee, total, address, source)
         VALUES (?, ?, ?, ?, ?, ?, 'subscription')
-      `).run(waPhone, sub.items_json, sub.total_price, delivery, total, sub.address);
+      `, [waPhone, sub.items_json, sub.total_price, delivery, total, sub.address]));
       
       const orderId = orderInfo.lastInsertRowid;
       
       // Link to subscription
-      db.prepare(`
+      (await db.run(`
         INSERT INTO subscription_orders (subscription_id, order_id, scheduled_date, status)
         VALUES (?, ?, ?, 'created')
-      `).run(sub.id, orderId, today);
+      `, [sub.id, orderId, today]));
       
       // Update next delivery date
       const nextDate = new Date();
@@ -3757,17 +3560,17 @@ cron.schedule('0 6 * * *', async () => {
       if (cyclesLeft !== null) cyclesLeft--;
       
       const updateStatus = cyclesLeft === 0 ? 'completed' : 'active';
-      db.prepare(`
+      (await db.run(`
         UPDATE subscriptions 
         SET next_delivery = ?, cycles_remaining = ?, status = ?, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
-      `).run(nextDate.toISOString().split('T')[0], cyclesLeft, updateStatus, sub.id);
+      `, [nextDate.toISOString().split('T')[0], cyclesLeft, updateStatus, sub.id]));
       
       console.log(`  ✅ Order #${orderId} created from subscription #${sub.id} for ${waPhone}`);
       
       // Notify customer
-      setImmediate(() => {
-        const customer = db.prepare('SELECT name FROM customers WHERE phone = ?').get(waPhone);
+      setImmediate(async () => {
+        const customer = (await db.get('SELECT name FROM customers WHERE phone = ?', [waPhone]));
         notifyCustomer(
           { id: orderId, phone: waPhone, address: sub.address, total },
           'placed'
@@ -3776,8 +3579,9 @@ cron.schedule('0 6 * * *', async () => {
     }
   } catch (e) {
     console.error('subscription cron error:', e);
+    throw e;
   }
-});
+}
 
 // ===== RAZORPAY WALLET TOP-UP =====
 
@@ -3809,7 +3613,7 @@ app.post('/api/wallet/topup/order', async (req, res) => {
 });
 
 // POST /api/wallet/topup/verify — verify payment & credit wallet
-app.post('/api/wallet/topup/verify', (req, res) => {
+app.post('/api/wallet/topup/verify', async (req, res) => {
   try {
     const { phone, razorpay_order_id, razorpay_payment_id, razorpay_signature, amount } = req.body || {};
     const cleanPhone = String(phone || '').replace(/\D/g, '');
@@ -3828,20 +3632,13 @@ app.post('/api/wallet/topup/verify', (req, res) => {
     }
 
     // ✅ Idempotency check - same payment_id se dobara credit nahi hoga
-    try { db.exec(`CREATE TABLE IF NOT EXISTS wallet_transactions (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      phone TEXT NOT NULL,
-      payment_id TEXT UNIQUE,
-      amount INTEGER NOT NULL,
-      type TEXT DEFAULT 'topup',
-      created_at TEXT DEFAULT CURRENT_TIMESTAMP
-    )`); } catch(e) {}
+    
 
     // Check if already processed
-    const existing = db.prepare('SELECT id FROM wallet_transactions WHERE payment_id = ?').get(razorpay_payment_id);
+    const existing = (await db.get('SELECT id FROM wallet_transactions WHERE payment_id = ?', [razorpay_payment_id]));
     if (existing) {
       // Already processed - return current balance without crediting again
-      const current = db.prepare('SELECT wallet_balance FROM customers WHERE phone = ?').get(`web:+91${cleanPhone}`);
+      const current = (await db.get('SELECT wallet_balance FROM customers WHERE phone = ?', [`web:+91${cleanPhone}`]));
       console.warn(`⚠️ Duplicate wallet topup attempt: ${razorpay_payment_id}`);
       return res.json({ ok: true, wallet: current ? current.wallet_balance : 0 });
     }
@@ -3849,12 +3646,12 @@ app.post('/api/wallet/topup/verify', (req, res) => {
     // Credit wallet
     const amt = parseInt(amount, 10);
     const waPhone = `web:+91${cleanPhone}`;
-    db.prepare('UPDATE customers SET wallet_balance = wallet_balance + ? WHERE phone = ?').run(amt, waPhone);
+    (await db.run('UPDATE customers SET wallet_balance = wallet_balance + ? WHERE phone = ?', [amt, waPhone]));
     
     // Record transaction
-    db.prepare('INSERT INTO wallet_transactions (phone, payment_id, amount, type) VALUES (?, ?, ?, ?)').run(waPhone, razorpay_payment_id, amt, 'topup');
+    (await db.run('INSERT INTO wallet_transactions (phone, payment_id, amount, type) VALUES (?, ?, ?, ?)', [waPhone, razorpay_payment_id, amt, 'topup']));
     
-    const updated = db.prepare('SELECT wallet_balance FROM customers WHERE phone = ?').get(waPhone);
+    const updated = (await db.get('SELECT wallet_balance FROM customers WHERE phone = ?', [waPhone]));
 
     console.log(`💳 Wallet topped up: +₹${amt} for ${cleanPhone} (${razorpay_payment_id})`);
     res.json({ ok: true, wallet: updated ? updated.wallet_balance : amt });
@@ -3866,7 +3663,7 @@ app.post('/api/wallet/topup/verify', (req, res) => {
 
 // ===== Referral System =====
 // POST /api/referral/apply - apply referral code during signup
-app.post('/api/referral/apply', (req, res) => {
+app.post('/api/referral/apply', async (req, res) => {
   try {
     const { phone, referral_code } = req.body || {};
     const cleanPhone = String(phone || '').replace(/\D/g, '');
@@ -3876,7 +3673,7 @@ app.post('/api/referral/apply', (req, res) => {
     const waPhone = `web:+91${cleanPhone}`;
     
     // Check if user already used a referral code (one-time only)
-    const customer = db.prepare('SELECT referred_by FROM customers WHERE phone = ?').get(waPhone);
+    const customer = (await db.get('SELECT referred_by FROM customers WHERE phone = ?', [waPhone]));
     if (customer && customer.referred_by) {
       return res.status(400).json({ ok: false, error: 'Referral already used. Only 1 referral per account.' });
     }
@@ -3888,7 +3685,7 @@ app.post('/api/referral/apply', (req, res) => {
     }
     
     // Verify referral code exists
-    const referrer = db.prepare('SELECT phone FROM customers WHERE referral_code = ?').get(referral_code);
+    const referrer = (await db.get('SELECT phone FROM customers WHERE referral_code = ?', [referral_code]));
     if (!referrer) {
       return res.status(400).json({ ok: false, error: 'Invalid referral code' });
     }
@@ -3899,7 +3696,7 @@ app.post('/api/referral/apply', (req, res) => {
     }
 
     // Apply referral (one-time only)
-    db.prepare('UPDATE customers SET referred_by = ? WHERE phone = ?').run(referral_code, waPhone);
+    (await db.run('UPDATE customers SET referred_by = ? WHERE phone = ?', [referral_code, waPhone]));
     
     console.log(`📤 Referral applied: ${referral_code} → ${cleanPhone} (one-time)`);
     res.json({ ok: true, message: 'Referral applied! Bonus will be credited after first order.' });
@@ -3910,19 +3707,19 @@ app.post('/api/referral/apply', (req, res) => {
 });
 
 // GET /api/referral/earnings/:phone - get referral earnings
-app.get('/api/referral/earnings/:phone', (req, res) => {
+app.get('/api/referral/earnings/:phone', async (req, res) => {
   try {
     const cleanPhone = String(req.params.phone).replace(/\D/g, '');
     const waPhone = `web:+91${cleanPhone}`;
     
-    const customer = db.prepare('SELECT * FROM customers WHERE phone = ?').get(waPhone);
+    const customer = (await db.get('SELECT * FROM customers WHERE phone = ?', [waPhone]));
     if (!customer) return res.json({ ok: true, earnings: 0, referred_count: 0 });
     
     // Count successful referrals (those who have placed at least 1 order)
-    const referredList = db.prepare(`
+    const referredList = (await db.get(`
       SELECT COALESCE(COUNT(*), 0) as cnt FROM customers 
       WHERE referred_by = ? AND phone IN (SELECT DISTINCT phone FROM orders)
-    `).get(customer.phone);
+    `, [customer.phone]));
     
     const referralEarnings = (referredList?.cnt || 0) * 100; // ₹100 per successful referral
     
@@ -3936,29 +3733,10 @@ app.get('/api/referral/earnings/:phone', (req, res) => {
 // ═══════════════════════════════════════════
 //  Live Chat System
 // ═══════════════════════════════════════════
-try {
-  db.exec(`CREATE TABLE IF NOT EXISTS chat_messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    phone TEXT NOT NULL,
-    sender TEXT NOT NULL,
-    message TEXT NOT NULL,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-  )`);
-  db.exec(`CREATE TABLE IF NOT EXISTS support_tickets (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    phone TEXT NOT NULL,
-    name TEXT,
-    category TEXT NOT NULL,
-    message TEXT NOT NULL,
-    status TEXT DEFAULT 'open',
-    admin_reply TEXT,
-    replied_at TEXT,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-  )`);
-} catch(e) { console.warn('chat/ticket table:', e.message); }
+
 
 // POST /api/customer/update — user updates profile
-app.post('/api/customer/update', (req, res) => {
+app.post('/api/customer/update', async (req, res) => {
   const { phone, name, email } = req.body || {};
   const cleanPhone = String(phone || '').replace(/\D/g, '');
   if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
@@ -3966,53 +3744,51 @@ app.post('/api/customer/update', (req, res) => {
   const webPhone = `web:+91${cleanPhone}`;
   
   // Add email column if not exists
-  try { db.prepare('ALTER TABLE customers ADD COLUMN email TEXT').run(); } catch(e) {}
   
   const updates = ['name = ?'];
   const params = [name || ''];
   if (email !== undefined) { updates.push('email = ?'); params.push(email || ''); }
   params.push(webPhone);
   
-  db.prepare(`UPDATE customers SET ${updates.join(', ')} WHERE phone = ?`).run(...params);
+  (await db.run(`UPDATE customers SET ${updates.join(', ')} WHERE phone = ?`, [...params]));
   res.json({ ok: true });
 });
 
 // POST /api/ticket/submit — user submits ticket
-app.post('/api/ticket/submit', (req, res) => {
+app.post('/api/ticket/submit', async (req, res) => {
   const { phone, name, category, message } = req.body || {};
   const cleanPhone = String(phone || '').replace(/\D/g, '');
   if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
   if (!category || !message || !message.trim()) return res.status(400).json({ ok: false, error: 'category and message required' });
   
   const webPhone = `web:+91${cleanPhone}`;
-  const info = db.prepare('INSERT INTO support_tickets (phone, name, category, message) VALUES (?, ?, ?, ?)')
-    .run(webPhone, name || '', category, message.trim().slice(0, 2000));
+  const info = (await db.run('INSERT INTO support_tickets (phone, name, category, message) VALUES (?, ?, ?, ?)', [webPhone, name || '', category, message.trim().slice(0, 2000)]));
   res.json({ ok: true, ticketId: info.lastInsertRowid });
 });
 
 // GET /api/tickets/:phone — user's tickets
-app.get('/api/tickets/:phone', (req, res) => {
+app.get('/api/tickets/:phone', async (req, res) => {
   const cleanPhone = String(req.params.phone).replace(/\D/g, '');
   if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
   const webPhone = `web:+91${cleanPhone}`;
-  const tickets = db.prepare('SELECT * FROM support_tickets WHERE phone = ? ORDER BY created_at DESC LIMIT 20').all(webPhone);
+  const tickets = (await db.all('SELECT * FROM support_tickets WHERE phone = ? ORDER BY created_at DESC LIMIT 20', [webPhone]));
   res.json({ ok: true, tickets });
 });
 
 // GET /admin/tickets — all tickets (admin)
-app.get('/admin/tickets', (req, res) => {
+app.get('/admin/tickets', async (req, res) => {
   const status = req.query.status || '';
   let tickets;
   if (status) {
-    tickets = db.prepare('SELECT * FROM support_tickets WHERE status = ? ORDER BY created_at DESC LIMIT 100').all(status);
+    tickets = (await db.all('SELECT * FROM support_tickets WHERE status = ? ORDER BY created_at DESC LIMIT 100', [status]));
   } else {
-    tickets = db.prepare('SELECT * FROM support_tickets ORDER BY created_at DESC LIMIT 100').all();
+    tickets = (await db.all('SELECT * FROM support_tickets ORDER BY created_at DESC LIMIT 100'));
   }
   res.json({ ok: true, tickets });
 });
 
 // POST /admin/ticket/reply — admin replies to ticket
-app.post('/admin/ticket/reply', (req, res) => {
+app.post('/admin/ticket/reply', async (req, res) => {
   const { ticketId, reply, status } = req.body || {};
   if (!ticketId) return res.status(400).json({ ok: false, error: 'ticketId required' });
   
@@ -4023,37 +3799,28 @@ app.post('/admin/ticket/reply', (req, res) => {
   if (!updates.length) return res.status(400).json({ ok: false, error: 'nothing to update' });
   
   params.push(ticketId);
-  db.prepare(`UPDATE support_tickets SET ${updates.join(', ')} WHERE id = ?`).run(...params);
+  (await db.run(`UPDATE support_tickets SET ${updates.join(', ')} WHERE id = ?`, [...params]));
   res.json({ ok: true });
 });
 
 // ═══════════════════════════════════════════
 //  Admin Push Notifications
 // ═══════════════════════════════════════════
-try {
-  db.exec(`CREATE TABLE IF NOT EXISTS admin_notifications (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    type TEXT DEFAULT 'offers',
-    title TEXT NOT NULL,
-    message TEXT NOT NULL,
-    icon TEXT DEFAULT '🔔',
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-  )`);
-} catch(e) {}
+
 
 // POST /admin/notification/send — admin sends notification to all users
-app.post('/admin/notification/send', (req, res) => {
+app.post('/admin/notification/send', async (req, res) => {
   const { type, title, message, icon } = req.body || {};
   if (!title || !message) return res.status(400).json({ ok: false, error: 'title and message required' });
   
-  db.prepare('INSERT INTO admin_notifications (type, title, message, icon) VALUES (?, ?, ?, ?)').run(type || 'offers', title, message, icon || '🔔');
+  (await db.run('INSERT INTO admin_notifications (type, title, message, icon) VALUES (?, ?, ?, ?)', [type || 'offers', title, message, icon || '🔔']));
   res.json({ ok: true });
 });
 
 // GET /api/notifications/admin — get admin notifications (for frontend to fetch)
-app.get('/api/notifications/admin', (req, res) => {
+app.get('/api/notifications/admin', async (req, res) => {
   try {
-    const notifs = db.prepare('SELECT * FROM admin_notifications ORDER BY created_at DESC LIMIT 20').all();
+    const notifs = (await db.all('SELECT * FROM admin_notifications ORDER BY created_at DESC LIMIT 20'));
     res.json({ ok: true, notifications: notifs });
   } catch(e) {
     res.json({ ok: true, notifications: [] });
@@ -4061,9 +3828,9 @@ app.get('/api/notifications/admin', (req, res) => {
 });
 
 // GET /admin/notifications — list all sent notifications (admin view)
-app.get('/admin/notifications', (req, res) => {
+app.get('/admin/notifications', async (req, res) => {
   try {
-    const notifs = db.prepare('SELECT * FROM admin_notifications ORDER BY created_at DESC LIMIT 50').all();
+    const notifs = (await db.all('SELECT * FROM admin_notifications ORDER BY created_at DESC LIMIT 50'));
     res.json({ ok: true, notifications: notifs });
   } catch(e) {
     res.json({ ok: true, notifications: [] });
@@ -4071,7 +3838,7 @@ app.get('/admin/notifications', (req, res) => {
 });
 
 // POST /api/ticket/reply — user adds more info to ticket
-app.post('/api/ticket/reply', (req, res) => {
+app.post('/api/ticket/reply', async (req, res) => {
   const { phone, ticketId, message } = req.body || {};
   const cleanPhone = String(phone || '').replace(/\D/g, '');
   if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
@@ -4080,42 +3847,42 @@ app.post('/api/ticket/reply', (req, res) => {
   const webPhone = `web:+91${cleanPhone}`;
   
   // Verify ticket belongs to user
-  const ticket = db.prepare('SELECT * FROM support_tickets WHERE id = ? AND phone = ?').get(ticketId, webPhone);
+  const ticket = (await db.get('SELECT * FROM support_tickets WHERE id = ? AND phone = ?', [ticketId, webPhone]));
   if (!ticket) return res.status(404).json({ ok: false, error: 'ticket not found' });
   
   // Append user reply to the message
   const updatedMessage = ticket.message + '\n\n--- User Update (' + new Date().toLocaleDateString('en-IN') + ') ---\n' + message.trim();
-  db.prepare('UPDATE support_tickets SET message = ? WHERE id = ?').run(updatedMessage, ticketId);
+  (await db.run('UPDATE support_tickets SET message = ? WHERE id = ?', [updatedMessage, ticketId]));
   res.json({ ok: true });
 });
 
 // POST /api/chat/send — user sends message
-app.post('/api/chat/send', (req, res) => {
+app.post('/api/chat/send', async (req, res) => {
   const { phone, message } = req.body || {};
   const cleanPhone = String(phone || '').replace(/\D/g, '');
   if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
   if (!message || !message.trim()) return res.status(400).json({ ok: false, error: 'empty message' });
   
   const webPhone = `web:+91${cleanPhone}`;
-  db.prepare('INSERT INTO chat_messages (phone, sender, message) VALUES (?, ?, ?)').run(webPhone, 'user', message.trim().slice(0, 1000));
+  (await db.run('INSERT INTO chat_messages (phone, sender, message) VALUES (?, ?, ?)', [webPhone, 'user', message.trim().slice(0, 1000)]));
   res.json({ ok: true });
 });
 
 // GET /api/chat/messages/:phone — get chat history for user
-app.get('/api/chat/messages/:phone', (req, res) => {
+app.get('/api/chat/messages/:phone', async (req, res) => {
   const cleanPhone = String(req.params.phone).replace(/\D/g, '');
   if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
   const webPhone = `web:+91${cleanPhone}`;
   
-  const messages = db.prepare('SELECT * FROM chat_messages WHERE phone = ? ORDER BY created_at ASC LIMIT 100').all(webPhone);
+  const messages = (await db.all('SELECT * FROM chat_messages WHERE phone = ? ORDER BY created_at ASC LIMIT 100', [webPhone]));
   res.json({ ok: true, messages });
 });
 
 // GET /admin/chats — get all active chats (admin)
-app.get('/admin/chats', (req, res) => {
+app.get('/admin/chats', async (req, res) => {
   
   // Get unique phones with last message
-  const chats = db.prepare(`
+  const chats = (await db.all(`
     SELECT phone, MAX(created_at) as last_message_at, 
     (SELECT message FROM chat_messages m2 WHERE m2.phone = m1.phone ORDER BY m2.created_at DESC LIMIT 1) as last_message,
     (SELECT sender FROM chat_messages m3 WHERE m3.phone = m1.phone ORDER BY m3.created_at DESC LIMIT 1) as last_sender,
@@ -4124,33 +3891,33 @@ app.get('/admin/chats', (req, res) => {
     GROUP BY phone
     ORDER BY last_message_at DESC
     LIMIT 50
-  `).all();
+  `));
   
   // Get customer names
-  const result = chats.map(chat => {
-    const customer = db.prepare('SELECT name FROM customers WHERE phone = ?').get(chat.phone);
+  const result = await Promise.all(chats.map(async (chat) => {
+    const customer = (await db.get('SELECT name FROM customers WHERE phone = ?', [chat.phone]));
     return { ...chat, name: customer?.name || 'Unknown' };
-  });
+  }));
   
   res.json({ ok: true, chats: result });
 });
 
 // GET /admin/chat/:phone — get messages for a specific user (admin)
-app.get('/admin/chat/:phone', (req, res) => {
+app.get('/admin/chat/:phone', async (req, res) => {
   const cleanPhone = String(req.params.phone).replace(/\D/g, '');
   const webPhone = cleanPhone.startsWith('web:') ? req.params.phone : `web:+91${cleanPhone}`;
   
-  const messages = db.prepare('SELECT * FROM chat_messages WHERE phone = ? ORDER BY created_at ASC LIMIT 100').all(webPhone);
-  const customer = db.prepare('SELECT name FROM customers WHERE phone = ?').get(webPhone);
+  const messages = (await db.all('SELECT * FROM chat_messages WHERE phone = ? ORDER BY created_at ASC LIMIT 100', [webPhone]));
+  const customer = (await db.get('SELECT name FROM customers WHERE phone = ?', [webPhone]));
   res.json({ ok: true, messages, name: customer?.name || 'Unknown' });
 });
 
 // POST /admin/chat/reply — admin replies to user
-app.post('/admin/chat/reply', (req, res) => {
+app.post('/admin/chat/reply', async (req, res) => {
   const { phone, message } = req.body || {};
   if (!phone || !message || !message.trim()) return res.status(400).json({ ok: false, error: 'missing fields' });
   
-  db.prepare('INSERT INTO chat_messages (phone, sender, message) VALUES (?, ?, ?)').run(phone, 'admin', message.trim().slice(0, 1000));
+  (await db.run('INSERT INTO chat_messages (phone, sender, message) VALUES (?, ?, ?)', [phone, 'admin', message.trim().slice(0, 1000)]));
   res.json({ ok: true });
 });
 
@@ -4160,62 +3927,31 @@ app.post('/admin/chat/reply', (req, res) => {
 
 // DB setup for rider
 try {
-  db.exec(`CREATE TABLE IF NOT EXISTS rider_earnings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    rider_id TEXT NOT NULL,
-    order_id INTEGER,
-    amount REAL DEFAULT 0,
-    type TEXT DEFAULT 'delivery',
-    status TEXT DEFAULT 'pending',
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-  )`);
-  db.exec(`CREATE TABLE IF NOT EXISTS rider_cod (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    rider_id TEXT NOT NULL,
-    order_id INTEGER NOT NULL,
-    amount REAL NOT NULL,
-    status TEXT DEFAULT 'collected',
-    deposited_at TEXT,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-  )`);
+  
+  
   // Add rider columns to orders if not exist
-  try { db.prepare('ALTER TABLE orders ADD COLUMN rider_id TEXT').run(); } catch(e) {}
-  try { db.prepare('ALTER TABLE orders ADD COLUMN delivery_otp TEXT').run(); } catch(e) {}
-  try { db.prepare('ALTER TABLE orders ADD COLUMN rider_accepted_at TEXT').run(); } catch(e) {}
-  try { db.prepare('ALTER TABLE orders ADD COLUMN rider_picked_at TEXT').run(); } catch(e) {}
-  try { db.prepare('ALTER TABLE orders ADD COLUMN rider_delivered_at TEXT').run(); } catch(e) {}
-  try { db.prepare('ALTER TABLE orders ADD COLUMN delivery_proof_url TEXT').run(); } catch(e) {}
-  try { db.prepare('ALTER TABLE orders ADD COLUMN delivery_proof_at TEXT').run(); } catch(e) {}
 
   // Rider ratings table (dedicated rider ratings from customers)
-  db.exec(`CREATE TABLE IF NOT EXISTS rider_ratings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    rider_id TEXT NOT NULL,
-    order_id INTEGER NOT NULL,
-    phone TEXT,
-    rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
-    comment TEXT,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-  )`);
+  
 } catch(e) { console.warn('Rider tables:', e.message); }
 
 // Rider session store — DB backed for persistence across restarts
 // Table created after db is initialized
-function createRiderSession(riderId) {
-  try { db.exec(`CREATE TABLE IF NOT EXISTS rider_sessions (token TEXT PRIMARY KEY, rider_id TEXT NOT NULL, created_at INTEGER NOT NULL)`); } catch(e) {}
+async function createRiderSession(riderId) {
+  
   const token = crypto.randomBytes(32).toString('hex');
   const now = Date.now();
-  db.prepare('INSERT INTO rider_sessions (token, rider_id, created_at) VALUES (?, ?, ?)').run(token, riderId, now);
-  db.prepare('DELETE FROM rider_sessions WHERE created_at < ?').run(now - 7 * 24 * 60 * 60 * 1000);
+  (await db.run('INSERT INTO rider_sessions (token, rider_id, created_at) VALUES (?, ?, ?)', [token, riderId, now]));
+  (await db.run('DELETE FROM rider_sessions WHERE created_at < ?', [now - 7 * 24 * 60 * 60 * 1000]));
   return token;
 }
 
-function requireRiderAuth(req, res, next) {
+async function requireRiderAuth(req, res, next) {
   const auth = req.headers['authorization'] || req.headers['x-rider-token'] || req.query.riderToken;
   if (!auth) return res.status(401).json({ ok: false, error: 'Rider authentication required' });
   const token = auth.replace('Bearer ', '');
-  try { db.exec(`CREATE TABLE IF NOT EXISTS rider_sessions (token TEXT PRIMARY KEY, rider_id TEXT NOT NULL, created_at INTEGER NOT NULL)`); } catch(e) {}
-  const session = db.prepare('SELECT * FROM rider_sessions WHERE token = ?').get(token);
+  
+  const session = (await db.get('SELECT * FROM rider_sessions WHERE token = ?', [token]));
   if (!session) return res.status(401).json({ ok: false, error: 'Invalid or expired rider token' });
   req.riderId = session.rider_id;
   next();
@@ -4270,12 +4006,12 @@ app.post('/api/rider/login', async (req, res) => {
   if (!result.ok) return res.status(400).json({ ok: false, error: result.error || 'Invalid OTP' });
 
   // OTP verified — generate rider session token
-  const riderToken = createRiderSession(rider.id);
+  const riderToken = await createRiderSession(rider.id);
   res.json({ ok: true, token: riderToken, rider: { id: rider.id, name: rider.name, phone: rider.phone, vehicleType: rider.vehicleType, vehicleNumber: rider.vehicleNumber, rating: rider.rating, totalDeliveries: rider.totalDeliveries, status: rider.status, bankDetails: rider.bankDetails, upiId: rider.upiId } });
 });
 
 // POST /api/rider/status - Toggle online/offline
-app.post('/api/rider/status', requireRiderAuth, (req, res) => {
+app.post('/api/rider/status', requireRiderAuth, async (req, res) => {
   const { riderId, status } = req.body || {};
   if (!riderId || !['available', 'busy', 'offline'].includes(status)) return res.status(400).json({ ok: false, error: 'invalid' });
   if (req.riderId !== riderId) return res.status(403).json({ ok: false, error: 'Access denied' });
@@ -4287,19 +4023,19 @@ app.post('/api/rider/status', requireRiderAuth, (req, res) => {
   if (idx === -1) return res.status(404).json({ ok: false, error: 'rider not found' });
   
   riders[idx].status = status;
-  settings.update({ orderTracking: { ...current.orderTracking, deliveryBoys: riders } });
+  await settings.update({ orderTracking: { ...current.orderTracking, deliveryBoys: riders } });
   res.json({ ok: true, status });
 });
 
 // GET /api/rider/dashboard/:riderId - Dashboard stats
-app.get('/api/rider/dashboard/:riderId', requireRiderAuth, (req, res) => {
+app.get('/api/rider/dashboard/:riderId', requireRiderAuth, async (req, res) => {
   const riderId = req.params.riderId;
   if (req.riderId !== riderId) return res.status(403).json({ ok: false, error: 'Access denied' });
   
   // Today's stats
-  const todayEarnings = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ? AND date(created_at, 'localtime') = date('now', 'localtime')`).get(riderId);
-  const todayDeliveries = db.prepare(`SELECT COUNT(*) as count FROM orders WHERE (rider_id = ? OR delivery_boy = ?) AND status = 'delivered' AND date(created_at, 'localtime') = date('now', 'localtime')`).get(riderId, riderId);
-  const pendingOrders = db.prepare(`SELECT COUNT(*) as count FROM orders WHERE (rider_id = ? OR delivery_boy = ?) AND status IN ('placed', 'preparing', 'out_for_delivery')`).get(riderId, riderId);
+  const todayEarnings = (await db.get(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ? AND date(created_at, 'localtime') = date('now', 'localtime')`, [riderId]));
+  const todayDeliveries = (await db.get(`SELECT COUNT(*) as count FROM orders WHERE (rider_id = ? OR delivery_boy = ?) AND status = 'delivered' AND date(created_at, 'localtime') = date('now', 'localtime')`, [riderId, riderId]));
+  const pendingOrders = (await db.get(`SELECT COUNT(*) as count FROM orders WHERE (rider_id = ? OR delivery_boy = ?) AND status IN ('placed', 'preparing', 'out_for_delivery')`, [riderId, riderId]));
   
   // Rating from settings
   const settings = require('./data/settings').get();
@@ -4317,7 +4053,7 @@ app.get('/api/rider/dashboard/:riderId', requireRiderAuth, (req, res) => {
 });
 
 // GET /api/rider/orders/:riderId - Get rider's orders
-app.get('/api/rider/orders/:riderId', requireRiderAuth, (req, res) => {
+app.get('/api/rider/orders/:riderId', requireRiderAuth, async (req, res) => {
   const riderId = req.params.riderId;
   if (req.riderId !== riderId) return res.status(403).json({ ok: false, error: 'Access denied' });
   const status = req.query.status || '';
@@ -4325,32 +4061,32 @@ app.get('/api/rider/orders/:riderId', requireRiderAuth, (req, res) => {
   let orders;
   if (status === 'new') {
     // Orders assigned to this rider OR broadcast to all riders, not yet picked up
-    orders = db.prepare(`SELECT * FROM orders WHERE (rider_id = ? OR delivery_boy = ? OR rider_id = 'all') AND status = 'placed' ORDER BY id DESC`).all(riderId, riderId);
+    orders = (await db.all(`SELECT * FROM orders WHERE (rider_id = ? OR delivery_boy = ? OR rider_id = 'all') AND status = 'placed' ORDER BY id DESC`, [riderId, riderId]));
   } else if (status === 'active') {
     // Orders this rider accepted and working on
-    orders = db.prepare(`SELECT * FROM orders WHERE (rider_id = ? OR delivery_boy = ?) AND rider_id != 'all' AND status IN ('preparing', 'out_for_delivery') ORDER BY id DESC`).all(riderId, riderId);
+    orders = (await db.all(`SELECT * FROM orders WHERE (rider_id = ? OR delivery_boy = ?) AND rider_id != 'all' AND status IN ('preparing', 'out_for_delivery') ORDER BY id DESC`, [riderId, riderId]));
   } else if (status === 'history') {
-    orders = db.prepare(`SELECT * FROM orders WHERE (rider_id = ? OR delivery_boy = ?) AND status IN ('delivered', 'cancelled') ORDER BY id DESC LIMIT 30`).all(riderId, riderId);
+    orders = (await db.all(`SELECT * FROM orders WHERE (rider_id = ? OR delivery_boy = ?) AND status IN ('delivered', 'cancelled') ORDER BY id DESC LIMIT 30`, [riderId, riderId]));
   } else {
-    orders = db.prepare(`SELECT * FROM orders WHERE (rider_id = ? OR delivery_boy = ? OR rider_id = 'all') ORDER BY id DESC LIMIT 50`).all(riderId, riderId);
+    orders = (await db.all(`SELECT * FROM orders WHERE (rider_id = ? OR delivery_boy = ? OR rider_id = 'all') ORDER BY id DESC LIMIT 50`, [riderId, riderId]));
   }
   
   // Parse items + get customer name
-  const result = orders.map(o => {
-    const customer = db.prepare('SELECT name FROM customers WHERE phone = ?').get(o.phone);
+  const result = await Promise.all(orders.map(async (o) => {
+    const customer = (await db.get('SELECT name FROM customers WHERE phone = ?', [o.phone]));
     return { ...o, items: JSON.parse(o.items_json || '[]'), customerName: customer?.name || 'Customer' };
-  });
+  }));
   
   res.json({ ok: true, orders: result });
 });
 
 // POST /api/rider/order/accept - Accept order
-app.post('/api/rider/order/accept', requireRiderAuth, (req, res) => {
+app.post('/api/rider/order/accept', requireRiderAuth, async (req, res) => {
   const { riderId, orderId } = req.body || {};
   if (!riderId || !orderId) return res.status(400).json({ ok: false, error: 'missing fields' });
   if (req.riderId !== riderId) return res.status(403).json({ ok: false, error: 'Access denied' });
   
-  const order = db.prepare('SELECT * FROM orders WHERE id = ? AND (rider_id = ? OR delivery_boy = ? OR rider_id = ?)').get(orderId, riderId, riderId, 'all');
+  const order = (await db.get('SELECT * FROM orders WHERE id = ? AND (rider_id = ? OR delivery_boy = ? OR rider_id = ?)', [orderId, riderId, riderId, 'all']));
   if (!order) return res.status(404).json({ ok: false, error: 'order not found or not assigned to you' });
   
   // Check if already accepted by another rider
@@ -4360,46 +4096,46 @@ app.post('/api/rider/order/accept', requireRiderAuth, (req, res) => {
   
   // Lock order to this rider + generate OTP + set status to preparing (rider will pick up)
   const otp = String(Math.floor(1000 + Math.random() * 9000));
-  db.prepare(`UPDATE orders SET status = 'preparing', rider_id = ?, delivery_boy = ?, rider_accepted_at = datetime('now'), delivery_otp = ? WHERE id = ?`).run(riderId, riderId, otp, orderId);
+  (await db.run(`UPDATE orders SET status = 'preparing', rider_id = ?, delivery_boy = ?, rider_accepted_at = datetime('now'), delivery_otp = ? WHERE id = ?`, [riderId, riderId, otp, orderId]));
   
   // Notify customer
-  const updatedOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
+  const updatedOrder = (await db.get('SELECT * FROM orders WHERE id = ?', [orderId]));
   if (updatedOrder) setImmediate(() => notifyCustomer(updatedOrder, 'preparing'));
   
   res.json({ ok: true, otp });
 });
 
 // POST /api/rider/order/status - Update order status
-app.post('/api/rider/order/status', requireRiderAuth, (req, res) => {
+app.post('/api/rider/order/status', requireRiderAuth, async (req, res) => {
   const { riderId, orderId, status } = req.body || {};
   if (req.riderId !== riderId) return res.status(403).json({ ok: false, error: 'Access denied' });
   const allowed = ['preparing', 'out_for_delivery', 'delivered'];
   if (!allowed.includes(status)) return res.status(400).json({ ok: false, error: 'invalid status' });
   
-  const order = db.prepare('SELECT * FROM orders WHERE id = ? AND (rider_id = ? OR delivery_boy = ?)').get(orderId, riderId, riderId);
+  const order = (await db.get('SELECT * FROM orders WHERE id = ? AND (rider_id = ? OR delivery_boy = ?)', [orderId, riderId, riderId]));
   if (!order) return res.status(404).json({ ok: false, error: 'order not found' });
   
   if (status === 'out_for_delivery') {
     const otp = order.delivery_otp || String(Math.floor(1000 + Math.random() * 9000));
-    db.prepare(`UPDATE orders SET status = ?, rider_picked_at = datetime('now'), delivery_otp = ? WHERE id = ?`).run(status, otp, orderId);
+    (await db.run(`UPDATE orders SET status = ?, rider_picked_at = datetime('now'), delivery_otp = ? WHERE id = ?`, [status, otp, orderId]));
   } else if (status === 'delivered') {
     return res.status(400).json({
       ok: false,
     error: 'Delivery photo and OTP verification are required before completing delivery'
     });
   } else {
-    db.prepare(`UPDATE orders SET status = ? WHERE id = ?`).run(status, orderId);
+    (await db.run(`UPDATE orders SET status = ? WHERE id = ?`, [status, orderId]));
   }
   
   // Notify customer
-  const updatedOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
+  const updatedOrder = (await db.get('SELECT * FROM orders WHERE id = ?', [orderId]));
   if (updatedOrder) setImmediate(() => notifyCustomer(updatedOrder, status));
   
   res.json({ ok: true, status });
 });
 
 // POST /api/rider/order/:id/delivery-proof - Upload mandatory delivery proof
-app.post('/api/rider/order/:id/delivery-proof', requireRiderAuth, upload.single('photo'), (req, res) => {
+app.post('/api/rider/order/:id/delivery-proof', requireRiderAuth, upload.single('photo'), async (req, res) => {
   try {
     const orderId = parseInt(req.params.id, 10);
     const riderId = req.riderId;
@@ -4412,12 +4148,12 @@ app.post('/api/rider/order/:id/delivery-proof', requireRiderAuth, upload.single(
       return res.status(400).json({ ok: false, error: 'Delivery photo is required' });
     }
 
-    const order = db.prepare(`
+    const order = (await db.get(`
       SELECT id, rider_id, delivery_boy, status
       FROM orders
       WHERE id = ?
         AND (rider_id = ? OR delivery_boy = ?)
-    `).get(orderId, riderId, riderId);
+    `, [orderId, riderId, riderId]));
 
     if (!order) {
       return res.status(404).json({ ok: false, error: 'Order not found or not assigned to you' });
@@ -4430,14 +4166,14 @@ app.post('/api/rider/order/:id/delivery-proof', requireRiderAuth, upload.single(
       });
     }
 
-    const proofUrl = '/photos/' + req.file.filename;
+    const proofUrl = await uploadFile(req.file);
 
-    db.prepare(`
+    (await db.run(`
       UPDATE orders
       SET delivery_proof_url = ?,
           delivery_proof_at = datetime('now')
       WHERE id = ?
-    `).run(proofUrl, orderId);
+    `, [proofUrl, orderId]));
 
     res.json({
       ok: true,
@@ -4454,11 +4190,11 @@ app.post('/api/rider/order/:id/delivery-proof', requireRiderAuth, upload.single(
 });
 
 // POST /api/rider/order/verify - Verify delivery OTP
-app.post('/api/rider/order/verify', requireRiderAuth, (req, res) => {
+app.post('/api/rider/order/verify', requireRiderAuth, async (req, res) => {
   const { orderId, otp } = req.body || {};
   const riderId = req.riderId;
   
-  const order = db.prepare('SELECT * FROM orders WHERE id = ? AND (rider_id = ? OR delivery_boy = ?)').get(orderId, riderId, riderId);
+  const order = (await db.get('SELECT * FROM orders WHERE id = ? AND (rider_id = ? OR delivery_boy = ?)', [orderId, riderId, riderId]));
   if (!order) return res.status(404).json({ ok: false, error: 'order not found' });
   if (order.delivery_otp !== otp) return res.status(400).json({ ok: false, error: 'Invalid OTP' });
   if (!order.delivery_proof_url) {
@@ -4469,24 +4205,24 @@ app.post('/api/rider/order/verify', requireRiderAuth, (req, res) => {
 }
 
   // Mark delivered
-  db.prepare(`UPDATE orders SET status = 'delivered', rider_delivered_at = datetime('now') WHERE id = ?`).run(orderId);
+  (await db.run(`UPDATE orders SET status = 'delivered', rider_delivered_at = datetime('now') WHERE id = ?`, [orderId]));
   
   // Credit earnings (prevent duplicate)
-  const existingEarning = db.prepare('SELECT id FROM rider_earnings WHERE rider_id = ? AND order_id = ?').get(riderId, orderId);
+  const existingEarning = (await db.get('SELECT id FROM rider_earnings WHERE rider_id = ? AND order_id = ?', [riderId, orderId]));
   if (!existingEarning) {
     const settings = require('./data/settings').get();
     const zones = settings.deliveryZones || [];
     const earning = zones[0]?.deliveryFee || 30;
-    db.prepare('INSERT INTO rider_earnings (rider_id, order_id, amount, type) VALUES (?, ?, ?, ?)').run(riderId, orderId, earning, 'delivery');
+    (await db.run('INSERT INTO rider_earnings (rider_id, order_id, amount, type) VALUES (?, ?, ?, ?)', [riderId, orderId, earning, 'delivery']));
     
     // Credit tip if any
     const orderTip = parseInt(order.tip || 0, 10);
     if (orderTip > 0) {
-      db.prepare('INSERT INTO rider_earnings (rider_id, order_id, amount, type) VALUES (?, ?, ?, ?)').run(riderId, orderId, orderTip, 'tip');
+      (await db.run('INSERT INTO rider_earnings (rider_id, order_id, amount, type) VALUES (?, ?, ?, ?)', [riderId, orderId, orderTip, 'tip']));
     }
     
     if (order.payment_method === 'cod') {
-      db.prepare('INSERT INTO rider_cod (rider_id, order_id, amount) VALUES (?, ?, ?)').run(riderId, orderId, order.total);
+      (await db.run('INSERT INTO rider_cod (rider_id, order_id, amount) VALUES (?, ?, ?)', [riderId, orderId, order.total]));
     }
   }
   
@@ -4497,23 +4233,23 @@ app.post('/api/rider/order/verify', requireRiderAuth, (req, res) => {
 });
 
 // GET /api/rider/earnings/:riderId - Earnings
-app.get('/api/rider/earnings/:riderId', requireRiderAuth, (req, res) => {
+app.get('/api/rider/earnings/:riderId', requireRiderAuth, async (req, res) => {
   const riderId = req.params.riderId;
   if (req.riderId !== riderId) return res.status(403).json({ ok: false, error: 'Access denied' });
-  const today = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ? AND date(created_at,'localtime')=date('now','localtime')`).get(riderId);
-  const week = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ? AND created_at >= datetime('now','-7 days')`).get(riderId);
-  const month = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ? AND created_at >= datetime('now','-30 days')`).get(riderId);
-  const recent = db.prepare(`SELECT * FROM rider_earnings WHERE rider_id = ? ORDER BY created_at DESC LIMIT 20`).all(riderId);
+  const today = (await db.get(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ? AND date(created_at,'localtime')=date('now','localtime')`, [riderId]));
+  const week = (await db.get(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ? AND created_at >= datetime('now','-7 days')`, [riderId]));
+  const month = (await db.get(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ? AND created_at >= datetime('now','-30 days')`, [riderId]));
+  const recent = (await db.all(`SELECT * FROM rider_earnings WHERE rider_id = ? ORDER BY created_at DESC LIMIT 20`, [riderId]));
   
   // COD
-  const codCollected = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM rider_cod WHERE rider_id = ? AND status='collected'`).get(riderId);
-  const codDeposited = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM rider_cod WHERE rider_id = ? AND status='deposited'`).get(riderId);
+  const codCollected = (await db.get(`SELECT COALESCE(SUM(amount),0) as total FROM rider_cod WHERE rider_id = ? AND status='collected'`, [riderId]));
+  const codDeposited = (await db.get(`SELECT COALESCE(SUM(amount),0) as total FROM rider_cod WHERE rider_id = ? AND status='deposited'`, [riderId]));
   
   res.json({ ok: true, today: today?.total||0, week: week?.total||0, month: month?.total||0, recent, codPending: (codCollected?.total||0)-(codDeposited?.total||0) });
 });
 
 // POST /api/rider/rate - Customer rates rider after delivery
-app.post('/api/rider/rate', (req, res) => {
+app.post('/api/rider/rate', async (req, res) => {
   const { phone, order_id, rider_rating, comment } = req.body || {};
   const cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
   if (cleanPhone.length !== 10) return res.status(400).json({ ok: false, error: 'invalid phone' });
@@ -4522,20 +4258,20 @@ app.post('/api/rider/rate', (req, res) => {
   if (!order_id) return res.status(400).json({ ok: false, error: 'order_id required' });
   
   // Find which rider delivered this order
-  const order = db.prepare('SELECT rider_id, delivery_boy FROM orders WHERE id = ?').get(order_id);
+  const order = (await db.get('SELECT rider_id, delivery_boy FROM orders WHERE id = ?', [order_id]));
   if (!order) return res.status(404).json({ ok: false, error: 'order not found' });
   
   const riderId = order.rider_id || order.delivery_boy;
   if (!riderId || riderId === 'all') return res.status(400).json({ ok: false, error: 'no rider assigned' });
   
   // Prevent duplicate rating
-  const existing = db.prepare('SELECT id FROM rider_ratings WHERE order_id = ? AND phone = ?').get(order_id, cleanPhone);
+  const existing = (await db.get('SELECT id FROM rider_ratings WHERE order_id = ? AND phone = ?', [order_id, cleanPhone]));
   if (existing) return res.status(400).json({ ok: false, error: 'already rated' });
   
-  db.prepare('INSERT INTO rider_ratings (rider_id, order_id, phone, rating, comment) VALUES (?, ?, ?, ?, ?)').run(riderId, order_id, cleanPhone, r, (comment || '').trim().slice(0, 500));
+  (await db.run('INSERT INTO rider_ratings (rider_id, order_id, phone, rating, comment) VALUES (?, ?, ?, ?, ?)', [riderId, order_id, cleanPhone, r, (comment || '').trim().slice(0, 500)]));
   
   // Update rider's average rating in settings
-  const avgRow = db.prepare('SELECT ROUND(AVG(rating),1) as avg, COUNT(*) as count FROM rider_ratings WHERE rider_id = ?').get(riderId);
+  const avgRow = (await db.get('SELECT ROUND(AVG(rating),1) as avg, COUNT(*) as count FROM rider_ratings WHERE rider_id = ?', [riderId]));
   if (avgRow && avgRow.avg) {
     try {
       const settings = require('./data/settings');
@@ -4544,7 +4280,7 @@ app.post('/api/rider/rate', (req, res) => {
       const idx = riders.findIndex(r => r.id === riderId);
       if (idx >= 0) {
         riders[idx].rating = avgRow.avg;
-        settings.update({ orderTracking: { ...current.orderTracking, deliveryBoys: riders } });
+        await settings.update({ orderTracking: { ...current.orderTracking, deliveryBoys: riders } });
       }
     } catch(e) {}
   }
@@ -4553,59 +4289,59 @@ app.post('/api/rider/rate', (req, res) => {
 });
 
 // GET /admin/rider-analytics - Admin rider analytics data
-app.get('/admin/rider-analytics', (req, res) => {
+app.get('/admin/rider-analytics', async (req, res) => {
   
   const settings = require('./data/settings').get();
   const riders = settings.orderTracking?.deliveryBoys || [];
   
-  const analytics = riders.map(rider => {
+  const analytics = await Promise.all(riders.map(async (rider) => {
     const riderId = rider.id;
     
     // Total orders delivered
-    const totalOrders = db.prepare(`SELECT COUNT(*) as count FROM orders WHERE (rider_id = ? OR delivery_boy = ?) AND status = 'delivered'`).get(riderId, riderId);
+    const totalOrders = (await db.get(`SELECT COUNT(*) as count FROM orders WHERE (rider_id = ? OR delivery_boy = ?) AND status = 'delivered'`, [riderId, riderId]));
     
     // Rating stats from rider_ratings table
-    const ratingStats = db.prepare(`SELECT ROUND(AVG(rating),1) as avg, COUNT(*) as count FROM rider_ratings WHERE rider_id = ?`).get(riderId);
+    const ratingStats = (await db.get(`SELECT ROUND(AVG(rating),1) as avg, COUNT(*) as count FROM rider_ratings WHERE rider_id = ?`, [riderId]));
     
     // Earnings
-    const totalEarnings = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ?`).get(riderId);
-    const todayEarnings = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ? AND date(created_at,'localtime')=date('now','localtime')`).get(riderId);
-    const weekEarnings = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ? AND created_at >= datetime('now','-7 days')`).get(riderId);
-    const monthEarnings = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ? AND created_at >= datetime('now','-30 days')`).get(riderId);
+    const totalEarnings = (await db.get(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ?`, [riderId]));
+    const todayEarnings = (await db.get(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ? AND date(created_at,'localtime')=date('now','localtime')`, [riderId]));
+    const weekEarnings = (await db.get(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ? AND created_at >= datetime('now','-7 days')`, [riderId]));
+    const monthEarnings = (await db.get(`SELECT COALESCE(SUM(amount),0) as total FROM rider_earnings WHERE rider_id = ? AND created_at >= datetime('now','-30 days')`, [riderId]));
     
     // Earnings history (last 30 days, grouped by date)
-    const earningsHistory = db.prepare(`
+    const earningsHistory = (await db.all(`
       SELECT date(created_at,'localtime') as day, SUM(amount) as total, COUNT(*) as orders
       FROM rider_earnings WHERE rider_id = ? AND created_at >= datetime('now','-30 days')
       GROUP BY date(created_at,'localtime') ORDER BY day DESC
-    `).all(riderId);
+    `, [riderId]));
     
     // COD
-    const codCollected = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM rider_cod WHERE rider_id = ? AND status='collected'`).get(riderId);
-    const codDeposited = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM rider_cod WHERE rider_id = ? AND status='deposited'`).get(riderId);
+    const codCollected = (await db.get(`SELECT COALESCE(SUM(amount),0) as total FROM rider_cod WHERE rider_id = ? AND status='collected'`, [riderId]));
+    const codDeposited = (await db.get(`SELECT COALESCE(SUM(amount),0) as total FROM rider_cod WHERE rider_id = ? AND status='deposited'`, [riderId]));
     
     // Recent ratings
-    const recentRatings = db.prepare(`
+    const recentRatings = (await db.all(`
       SELECT rr.rating, rr.comment, rr.created_at, rr.order_id, c.name as customer_name
       FROM rider_ratings rr LEFT JOIN customers c ON c.phone LIKE '%' || rr.phone
       WHERE rr.rider_id = ? ORDER BY rr.created_at DESC LIMIT 10
-    `).all(riderId);
+    `, [riderId]));
     
     // Complaints (tickets about this rider)
-    const complaints = db.prepare(`
+    const complaints = (await db.all(`
       SELECT * FROM support_tickets WHERE category = 'delivery' AND message LIKE ? ORDER BY created_at DESC LIMIT 10
-    `).all(`%${rider.name || riderId}%`);
+    `, [`%${rider.name || riderId}%`]));
     
     // Average delivery time
-    const avgTime = db.prepare(`
+    const avgTime = (await db.get(`
       SELECT AVG(
-        CAST((julianday(rider_delivered_at) - julianday(rider_accepted_at)) * 24 * 60 AS INTEGER)
+        CAST(EXTRACT(EPOCH FROM (rider_delivered_at::timestamp - rider_accepted_at::timestamp)) / 60 AS INTEGER)
       ) as avg_minutes
       FROM orders WHERE (rider_id = ? OR delivery_boy = ?) AND status = 'delivered' AND rider_accepted_at IS NOT NULL AND rider_delivered_at IS NOT NULL
-    `).get(riderId, riderId);
+    `, [riderId, riderId]));
     
     // Orders by status
-    const activeOrders = db.prepare(`SELECT COUNT(*) as count FROM orders WHERE (rider_id = ? OR delivery_boy = ?) AND status IN ('preparing','out_for_delivery')`).get(riderId, riderId);
+    const activeOrders = (await db.get(`SELECT COUNT(*) as count FROM orders WHERE (rider_id = ? OR delivery_boy = ?) AND status IN ('preparing','out_for_delivery')`, [riderId, riderId]));
     
     return {
       id: rider.id,
@@ -4632,37 +4368,20 @@ app.get('/admin/rider-analytics', (req, res) => {
       complaints,
       avgDeliveryMinutes: Math.round(avgTime?.avg_minutes || 0)
     };
-  });
+  }));
   
   // Overall stats
   const overallStats = {
     totalRiders: riders.length,
     onlineRiders: riders.filter(r => r.status === 'available').length,
-    totalDeliveries: db.prepare(`SELECT COUNT(*) as c FROM orders WHERE status='delivered' AND rider_id IS NOT NULL`).get()?.c || 0,
-    avgRating: db.prepare(`SELECT ROUND(AVG(rating),1) as avg FROM rider_ratings`).get()?.avg || 5.0,
-    totalEarnings: db.prepare(`SELECT COALESCE(SUM(amount),0) as t FROM rider_earnings`).get()?.t || 0,
-    todayDeliveries: db.prepare(`SELECT COUNT(*) as c FROM orders WHERE status='delivered' AND rider_id IS NOT NULL AND date(rider_delivered_at,'localtime')=date('now','localtime')`).get()?.c || 0
+    totalDeliveries: (await db.get(`SELECT COUNT(*) as c FROM orders WHERE status='delivered' AND rider_id IS NOT NULL`))?.c || 0,
+    avgRating: (await db.get(`SELECT ROUND(AVG(rating),1) as avg FROM rider_ratings`))?.avg || 5.0,
+    totalEarnings: (await db.get(`SELECT COALESCE(SUM(amount),0) as t FROM rider_earnings`))?.t || 0,
+    todayDeliveries: (await db.get(`SELECT COUNT(*) as c FROM orders WHERE status='delivered' AND rider_id IS NOT NULL AND date(rider_delivered_at,'localtime')=date('now','localtime')`))?.c || 0
   };
   
   res.json({ ok: true, riders: analytics, stats: overallStats });
 });
-
-app.listen(PORT, () => {
-  console.log(`🥩 MeatPe server listening on :${PORT}`);
-
-  // Self-ping every 14 minutes to prevent Render free tier sleep
-  const SELF_URL = process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
-  setInterval(async () => {
-    try {
-      await axios.get(`${SELF_URL}/health`, { timeout: 5000 });
-      console.log('🏓 Self-ping OK — server awake');
-    } catch (e) {
-      // Silent fail — server is running anyway
-    }
-  }, 14 * 60 * 1000); // every 14 minutes
-});
-
-
 
 // ===== LOCATION TRACKING ENDPOINTS =====
 
@@ -4833,8 +4552,7 @@ async function resolveOrderDeliveryLocation(order) {
   };
 
   try {
-    db.prepare('UPDATE orders SET address = ? WHERE id = ?')
-      .run(JSON.stringify(merged), order.id);
+    (await db.run('UPDATE orders SET address = ? WHERE id = ?', [JSON.stringify(merged), order.id]));
   } catch (e) {
     console.warn('Could not persist geocoded delivery coordinates:', e.message);
   }
@@ -4848,7 +4566,7 @@ async function resolveOrderDeliveryLocation(order) {
 }
 
 // POST /api/rider/location/update - Rider updates their location
-app.post('/api/rider/location/update', requireRiderAuth, (req, res) => {
+app.post('/api/rider/location/update', requireRiderAuth, async (req, res) => {
   const { orderId, riderId, riderName, riderPhone, latitude, longitude, accuracy, heading, speed } = req.body || {};
 
   if (!orderId || latitude === undefined || longitude === undefined) {
@@ -4859,9 +4577,9 @@ app.post('/api/rider/location/update', requireRiderAuth, (req, res) => {
   }
 
   try {
-    const order = db.prepare(
+    const order = (await db.get(
       'SELECT * FROM orders WHERE id = ? AND (rider_id = ? OR delivery_boy = ?)'
-    ).get(orderId, riderId, riderId);
+    , [orderId, riderId, riderId]));
 
     if (!order) {
       return res.status(404).json({
@@ -4870,7 +4588,7 @@ app.post('/api/rider/location/update', requireRiderAuth, (req, res) => {
       });
     }
 
-    db.prepare(`
+    (await db.run(`
       INSERT INTO rider_locations
         (order_id, rider_name, rider_phone, latitude, longitude, accuracy, heading, speed, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
@@ -4883,16 +4601,14 @@ app.post('/api/rider/location/update', requireRiderAuth, (req, res) => {
         heading = excluded.heading,
         speed = excluded.speed,
         updated_at = datetime('now')
-    `).run(
-      orderId,
+    `, [orderId,
       riderName || 'Rider',
       riderPhone || '',
       Number(latitude),
       Number(longitude),
       Number(accuracy) || 0,
       Number(heading) || 0,
-      Number(speed) || 0
-    );
+      Number(speed) || 0]));
 
     res.json({ ok: true, message: 'Location updated' });
   } catch (err) {
@@ -4921,21 +4637,21 @@ app.get('/api/customer/rider/location/:orderId', async (req, res) => {
       'app:+91' + cleanPhone
     ];
 
-    const order = db.prepare(`
+    const order = (await db.get(`
       SELECT *
       FROM orders
       WHERE id = ?
         AND phone IN (?, ?, ?)
-    `).get(orderId, ...phoneVariants);
+    `, [orderId, ...phoneVariants]));
 
     if (!order) {
       return res.status(404).json({ ok: false, error: 'Order not found' });
     }
 
     const deliveryAddress = await resolveOrderDeliveryLocation(order);
-    const location = db.prepare(
+    const location = (await db.get(
       'SELECT * FROM rider_locations WHERE order_id = ?'
-    ).get(orderId);
+    , [orderId]));
 
     if (!location) {
       return res.json({
@@ -4982,9 +4698,9 @@ app.get('/api/rider/order/:orderId/delivery-location', requireRiderAuth, async (
   }
 
   try {
-    const order = db.prepare(
+    const order = (await db.get(
       'SELECT * FROM orders WHERE id = ? AND (rider_id = ? OR delivery_boy = ?)'
-    ).get(orderId, riderId, riderId);
+    , [orderId, riderId, riderId]));
 
     if (!order) {
       return res.status(404).json({
@@ -5029,9 +4745,9 @@ app.get('/api/rider/route/:orderId', requireRiderAuth, async (req, res) => {
   }
 
   try {
-    const order = db.prepare(
+    const order = (await db.get(
       'SELECT * FROM orders WHERE id = ? AND (rider_id = ? OR delivery_boy = ?)'
-    ).get(orderId, riderId, riderId);
+    , [orderId, riderId, riderId]));
 
     if (!order) {
       return res.status(404).json({
@@ -5106,3 +4822,53 @@ app.get('/api/rider/route/:orderId', requireRiderAuth, async (req, res) => {
 });
 
 
+
+// ===== Cron endpoints (Vercel Cron; also usable from any scheduler) =====
+// Protected by CRON_SECRET: Vercel sends it as `Authorization: Bearer <secret>`
+// when the env var is set on the project. No secret configured = disabled.
+const CRON_JOBS = {
+  'ig-post': igPostCronJob,
+  'backup': backupCronJob,
+  'subscriptions': subscriptionCronJob,
+};
+app.get('/api/cron/:job', async (req, res) => {
+  const secret = process.env.CRON_SECRET;
+  const auth = req.headers.authorization || '';
+  if (!secret || auth !== `Bearer ${secret}`) {
+    return res.status(401).json({ ok: false, error: 'Unauthorized' });
+  }
+  const job = CRON_JOBS[req.params.job];
+  if (!job) return res.status(404).json({ ok: false, error: 'Unknown cron job' });
+  try {
+    await db.ensureDb();
+    const result = await job();
+    res.json({ ok: true, job: req.params.job, result: result || null });
+  } catch (e) {
+    console.error(`cron ${req.params.job} failed:`, e.message);
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+// ===== Error handler (async rejections land here via the wrapper above) =====
+app.use((err, req, res, next) => {
+  console.error('Unhandled error:', err && err.message);
+  if (res.headersSent) return next(err);
+  res.status(err.status || 500).json({ ok: false, error: err.message || 'server error' });
+});
+
+// ===== Dual-mode start =====
+// EC2/pm2: `node src/server.js` listens + schedules cron jobs in-process.
+// Vercel: api/index.js requires this file and uses the exported app;
+// no listen, no node-cron (Vercel Cron hits /api/cron/<job> instead).
+if (require.main === module) {
+  cron.schedule('30 5 * * *', () => igPostCronJob().catch((e) => console.error('Auto-post failed:', e.message)));
+  cron.schedule('0 0 * * *', () => backupCronJob().catch((e) => console.error('❌ Scheduled backup failed:', e.message)));
+  cron.schedule('0 6 * * *', () => subscriptionCronJob().catch((e) => console.error('subscription cron error:', e.message)));
+  console.log('📅 Cron jobs scheduled (ig-post 05:30 UTC, backup 00:00, subscriptions 06:00)');
+  db.ensureDb().catch((e) => console.error('DB init failed:', e.message));
+  app.listen(PORT, () => {
+    console.log(`🥩 MeatPe server listening on :${PORT}`);
+  });
+}
+
+module.exports = app;

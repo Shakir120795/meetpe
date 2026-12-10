@@ -1,138 +1,69 @@
-// SQLite init — creates tables if not exist
-// SAFE MODE: Never drops tables or deletes data
-const path = require('path');
-const fs = require('fs');
-const Database = require('better-sqlite3');
+// Postgres init — idempotent schema creation, safe under serverless
+// concurrency (CREATE TABLE IF NOT EXISTS; concurrent cold starts may race
+// briefly on catalog creation, so ensureDb retries once on failure).
+// SAFE MODE: never drops tables or deletes data.
 require('dotenv').config();
+const db = require('./pg');
+const SCHEMA_SQL = require('./schema');
 
-const dbPath = process.env.DB_PATH || './data/meatpe.db';
-const dir = path.dirname(dbPath);
-if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+let readyPromise = null;
 
-const db = new Database(dbPath);
-db.pragma('journal_mode = WAL'); // Write-Ahead Logging for better concurrency
-db.pragma('synchronous = NORMAL'); // Balance between safety and performance
-db.pragma('foreign_keys = ON'); // Enable foreign key constraints
-
-// Import backup and migration utilities
-const { createBackup } = require('./backup');
-const { applyMigrations, verifyIntegrity } = require('./migrations');
-
-// Create initial backup on startup (if not already done today)
-const backupDir = path.join(dir, 'backups');
-if (fs.existsSync(backupDir)) {
-  const today = new Date().toISOString().split('T')[0];
-  const todayBackups = fs.readdirSync(backupDir).filter(f => f.includes(today));
-  if (todayBackups.length === 0) {
-    console.log('📦 Creating daily backup...');
-    createBackup();
+async function initOnce() {
+  await db.exec(SCHEMA_SQL);
+  // Seed notification templates (formerly initNotificationTemplates in server.js)
+  const templates = [
+    ['order_placed', 'Order Confirmed', '✅ *Order Confirmed!* — {SHOP_NAME}\n\nOrder #{ORDER_ID}\nTotal: ₹{TOTAL}\nETA: ~30 minutes 🛵\n\n📍 Delivery to:\n{ADDRESS}\n\nThank you for ordering!', 'whatsapp,email'],
+    ['order_preparing', 'Order Preparing', "👨‍🍳 *Your order is being prepared* — {SHOP_NAME}\n\nOrder #{ORDER_ID}\nWe're cleaning + cutting your meat fresh right now.", 'whatsapp,sms'],
+    ['order_out_for_delivery', 'Out for Delivery', '🛵 *Out for delivery!* — {SHOP_NAME}\n\nOrder #{ORDER_ID}\nYour fresh meat is on the way. ETA: {ETA} minutes.\n\nTotal: ₹{TOTAL}', 'whatsapp,sms'],
+    ['order_delivered', 'Order Delivered', '✅ *Order Delivered* — {SHOP_NAME}\n\nOrder #{ORDER_ID}\nThank you for ordering! Enjoy your fresh meat 🥩\n\nIf any issue, reply within 2 hours with a photo.', 'whatsapp,email,sms'],
+    ['order_cancelled', 'Order Cancelled', '❌ *Order Cancelled* — {SHOP_NAME}\n\nOrder #{ORDER_ID}\nYour order has been cancelled. Refund will be processed shortly.', 'whatsapp,email'],
+  ];
+  for (const [name, subject, body, channels] of templates) {
+    await db.run(
+      'INSERT INTO notification_templates (name, subject, body, channels, active) VALUES (?, ?, ?, ?, 1) ON CONFLICT (name) DO NOTHING',
+      [name, subject, body, channels]
+    );
   }
-} else {
-  console.log('📦 First-time backup...');
-  createBackup();
+  const { ensureData } = require('../data/store');
+  await ensureData();
 }
 
-// Create base tables (NEVER use DROP TABLE)
-db.exec(`
-  CREATE TABLE IF NOT EXISTS customers (
-    phone        TEXT PRIMARY KEY,
-    name         TEXT,
-    address      TEXT,
-    reward_cash  INTEGER DEFAULT 0,
-    wallet_balance INTEGER DEFAULT 0,
-    is_plus      INTEGER DEFAULT 0,
-    plus_until   TEXT,
-    created_at   TEXT DEFAULT CURRENT_TIMESTAMP,
-    updated_at   TEXT DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS sessions (
-    phone        TEXT PRIMARY KEY,
-    state        TEXT,
-    cart_json    TEXT,
-    updated_at   TEXT DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS orders (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    phone          TEXT,
-    items_json     TEXT,
-    subtotal       INTEGER,
-    delivery_fee   INTEGER,
-    total          INTEGER,
-    address        TEXT,
-    status         TEXT DEFAULT 'placed',
-    source         TEXT DEFAULT 'web',
-    created_at     TEXT DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS saved_addresses (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    phone      TEXT NOT NULL,
-    tag        TEXT DEFAULT 'Home',
-    address    TEXT NOT NULL,
-    is_default INTEGER DEFAULT 0,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS rewards (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    phone        TEXT,
-    amount       INTEGER,
-    expires_at   TEXT,
-    used         INTEGER DEFAULT 0,
-    created_at   TEXT DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS reviews (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    order_id     INTEGER,
-    phone        TEXT,
-    item_code    TEXT,
-    rating       INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
-    comment      TEXT,
-    status       TEXT DEFAULT 'pending',
-    created_at   TEXT DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS rider_locations (
-    order_id     INTEGER PRIMARY KEY,
-    rider_name   TEXT,
-    rider_phone  TEXT,
-    latitude     REAL NOT NULL,
-    longitude    REAL NOT NULL,
-    accuracy     REAL,
-    heading      REAL,
-    speed        REAL,
-    updated_at   TEXT DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (order_id) REFERENCES orders(id)
-  );
-
-  CREATE TABLE IF NOT EXISTS support_tickets (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    phone TEXT NOT NULL,
-    name TEXT,
-    category TEXT NOT NULL,
-    message TEXT NOT NULL,
-    status TEXT DEFAULT 'open',
-    admin_reply TEXT,
-    replied_at TEXT,
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP
-  );
-`);
-
-// Apply all safe migrations (adds missing columns)
-applyMigrations(db);
-
-// Verify database integrity
-const integrity = verifyIntegrity(db);
-if (!integrity.ok) {
-  console.error('❌ DATABASE INTEGRITY CHECK FAILED!');
-  console.error('Errors:', integrity.errors);
-  process.exit(1);
+function ensureDb() {
+  if (!readyPromise) {
+    readyPromise = (async () => {
+      try {
+        await initOnce();
+      } catch (e) {
+        // Concurrent cold starts can collide creating tables/indexes; the
+        // winner finishes, we retry once and then everything exists.
+        console.warn('DB init retry after:', e.message);
+        await new Promise((r) => setTimeout(r, 500));
+        await initOnce();
+      }
+      console.log('✅ DB ready (Postgres)');
+    })().catch((e) => {
+      readyPromise = null; // allow next request to retry
+      throw e;
+    });
+  }
+  return readyPromise;
 }
 
-console.log(`✅ DB ready at ${dbPath}`);
-console.log(`📊 Stats: ${Object.keys(integrity.tables).length} tables verified`);
+db.ensureDb = ensureDb;
+
+if (require.main === module) {
+  ensureDb()
+    .then(async () => {
+      const tables = await db.all(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name"
+      );
+      console.log(`📊 ${tables.length} tables: ${tables.map((t) => t.table_name).join(', ')}`);
+      await db.pool().end();
+    })
+    .catch((e) => {
+      console.error('❌ DB init failed:', e.message);
+      process.exit(1);
+    });
+}
 
 module.exports = db;

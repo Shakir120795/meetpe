@@ -1,20 +1,22 @@
 // Cleanup duplicate customers and migrate order addresses to saved_addresses
-const Database = require('better-sqlite3');
+// One-off maintenance script (Postgres): node src/db/cleanup-duplicates.js
+require('dotenv').config();
 const { createBackup } = require('./backup');
+const db = require('./init');
 
-const dbPath = process.env.DB_PATH || './data/meatpe.db';
-const db = new Database(dbPath);
+(async () => {
+await db.ensureDb();
 
 console.log('🔄 Starting data cleanup and migration...\n');
 
 // STEP 1: Backup first
 console.log('📦 Creating backup before cleanup...');
-createBackup();
+await createBackup();
 
 // STEP 2: Merge duplicate customers (web: + whatsapp: prefixes)
 console.log('\n🔍 Finding duplicate customers...');
 
-const allCustomers = db.prepare('SELECT phone, name, wallet_balance, created_at FROM customers ORDER BY created_at ASC').all();
+const allCustomers = (await db.all('SELECT phone, name, wallet_balance, created_at FROM customers ORDER BY created_at ASC'));
 const phoneMap = new Map(); // clean phone -> customer data
 
 allCustomers.forEach(c => {
@@ -49,7 +51,7 @@ console.log(`Found ${duplicates.length} duplicate customers\n`);
 if (duplicates.length > 0) {
   console.log('🔧 Merging duplicates...');
   
-  duplicates.forEach(dup => {
+  for (const dup of duplicates) {
     const webPhone = dup.web.phone;
     const waPhone = dup.whatsapp.phone;
     
@@ -67,40 +69,40 @@ if (duplicates.length > 0) {
     const totalWallet = (dup.web.wallet_balance || 0) + (dup.whatsapp.wallet_balance || 0);
     
     // Update web: entry with merged data
-    db.prepare(`
+    (await db.run(`
       UPDATE customers 
       SET name = ?, wallet_balance = ?
       WHERE phone = ?
-    `).run(betterName, totalWallet, webPhone);
+    `, [betterName, totalWallet, webPhone]));
     
     // Update all orders from whatsapp: to web:
-    db.prepare('UPDATE orders SET phone = ? WHERE phone = ?').run(webPhone, waPhone);
+    (await db.run('UPDATE orders SET phone = ? WHERE phone = ?', [webPhone, waPhone]));
     
     // Update all saved_addresses from whatsapp: to web:
-    db.prepare('UPDATE saved_addresses SET phone = ? WHERE phone = ?').run(webPhone, waPhone);
+    (await db.run('UPDATE saved_addresses SET phone = ? WHERE phone = ?', [webPhone, waPhone]));
     
     // Update all reviews from whatsapp: to web:
-    db.prepare('UPDATE reviews SET phone = ? WHERE phone = ?').run(webPhone, waPhone);
+    (await db.run('UPDATE reviews SET phone = ? WHERE phone = ?', [webPhone, waPhone]));
     
     // Update all rewards from whatsapp: to web:
-    db.prepare('UPDATE rewards SET phone = ? WHERE phone = ?').run(webPhone, waPhone);
+    (await db.run('UPDATE rewards SET phone = ? WHERE phone = ?', [webPhone, waPhone]));
     
     // Delete whatsapp: customer entry
-    db.prepare('DELETE FROM customers WHERE phone = ?').run(waPhone);
+    (await db.run('DELETE FROM customers WHERE phone = ?', [waPhone]));
     
     console.log(`    ✅ Merged successfully (Name: ${betterName}, Wallet: ₹${totalWallet})\n`);
-  });
+  }
 }
 
 // STEP 3: Migrate order addresses to saved_addresses
 console.log('\n📍 Migrating order addresses to saved_addresses...');
 
-const allOrders = db.prepare(`
+const allOrders = (await db.all(`
   SELECT DISTINCT phone, address 
   FROM orders 
   WHERE address IS NOT NULL AND address != ''
   ORDER BY phone, created_at DESC
-`).all();
+`));
 
 const addressMap = new Map(); // phone -> Set of addresses
 
@@ -113,26 +115,26 @@ allOrders.forEach(o => {
 
 let migratedCount = 0;
 
-addressMap.forEach((addresses, phone) => {
-  const existing = db.prepare('SELECT address FROM saved_addresses WHERE phone = ?').all(phone);
+for (const [phone, addresses] of addressMap) {
+  const existing = (await db.all('SELECT address FROM saved_addresses WHERE phone = ?', [phone]));
   const existingAddresses = new Set(existing.map(a => a.address.trim().toLowerCase()));
   
   let isFirst = existing.length === 0; // First address becomes default
   
-  addresses.forEach(address => {
+  for (const address of addresses) {
     const cleanAddr = address.trim();
-    if (!cleanAddr || cleanAddr.length < 5) return; // Skip invalid addresses
+    if (!cleanAddr || cleanAddr.length < 5) continue; // Skip invalid addresses
     
     // Check if already exists (case-insensitive)
     if (existingAddresses.has(cleanAddr.toLowerCase())) {
-      return; // Skip duplicate
+      continue; // Skip duplicate
     }
     
     try {
-      db.prepare(`
+      (await db.run(`
         INSERT INTO saved_addresses (phone, tag, address, is_default)
         VALUES (?, ?, ?, ?)
-      `).run(phone, 'Home', cleanAddr, isFirst ? 1 : 0);
+      `, [phone, 'Home', cleanAddr, isFirst ? 1 : 0]));
       
       migratedCount++;
       isFirst = false;
@@ -142,18 +144,18 @@ addressMap.forEach((addresses, phone) => {
     } catch (e) {
       console.warn(`  ⚠️  Failed to migrate address: ${e.message}`);
     }
-  });
-});
+  }
+}
 
 console.log(`\n✅ Migrated ${migratedCount} addresses to saved_addresses table\n`);
 
 // STEP 4: Final stats
 console.log('📊 Final Statistics:');
 const stats = {
-  customers: db.prepare('SELECT COUNT(*) as count FROM customers').get().count,
-  orders: db.prepare('SELECT COUNT(*) as count FROM orders').get().count,
-  saved_addresses: db.prepare('SELECT COUNT(*) as count FROM saved_addresses').get().count,
-  reviews: db.prepare('SELECT COUNT(*) as count FROM reviews').get().count
+  customers: (await db.get('SELECT COUNT(*) as count FROM customers')).count,
+  orders: (await db.get('SELECT COUNT(*) as count FROM orders')).count,
+  saved_addresses: (await db.get('SELECT COUNT(*) as count FROM saved_addresses')).count,
+  reviews: (await db.get('SELECT COUNT(*) as count FROM reviews')).count
 };
 
 console.log(`  Customers: ${stats.customers}`);
@@ -161,8 +163,8 @@ console.log(`  Orders: ${stats.orders}`);
 console.log(`  Saved Addresses: ${stats.saved_addresses}`);
 console.log(`  Reviews: ${stats.reviews}`);
 
-db.close();
-
 console.log('\n✅ Cleanup and migration completed successfully!');
 console.log('📦 Backup was created before any changes');
+await db.pool().end();
+})().catch((e) => { console.error(e); process.exit(1); });
 console.log('🔄 Please restart the server: pm2 restart meetpe\n');

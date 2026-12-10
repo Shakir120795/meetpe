@@ -1,11 +1,7 @@
 // Site Settings — editable from admin panel
 // Stored in /data/settings.json
 
-const fs = require('fs');
-const path = require('path');
-
-const DATA_DIR = path.join(__dirname, '..', '..', 'data');
-const FILE = path.join(DATA_DIR, 'settings.json');
+const store = require('./store'); // Postgres-backed (app_settings), seeded from data/settings.json
 
 const defaults = {
   branding: {
@@ -463,18 +459,12 @@ const defaults = {
   ],
 };
 
-function ensureDir() {
-  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-
 function read() {
-  ensureDir();
-  if (!fs.existsSync(FILE)) {
-    fs.writeFileSync(FILE, JSON.stringify(defaults, null, 2));
+  const data = store.getSettingsRawCache();
+  if (!data) {
     return JSON.parse(JSON.stringify(defaults));
   }
   try {
-    const data = JSON.parse(fs.readFileSync(FILE, 'utf8'));
     // Merge with defaults to ensure all keys exist
     return {
       branding: { ...defaults.branding, ...data.branding },
@@ -541,21 +531,20 @@ function read() {
       storeClosedMessage: data.storeClosedMessage || 'We are currently unavailable. Please try again later.',
     };
   } catch (e) {
-    console.warn('settings.json read failed:', e.message);
+    console.warn('settings read failed:', e.message);
     return JSON.parse(JSON.stringify(defaults));
   }
 }
 
-function write(data) {
-  ensureDir();
-  fs.writeFileSync(FILE, JSON.stringify(data, null, 2));
+async function write(data) {
+  await store.saveSettings(data);
 }
 
 function get() {
   return read();
 }
 
-function update(patch) {
+async function update(patch) {
   const current = read();
   // Deep merge each section
   if (patch.branding) current.branding = { ...current.branding, ...patch.branding };
@@ -623,7 +612,7 @@ function update(patch) {
   if (Array.isArray(patch.membershipRules)) current.membershipRules = patch.membershipRules;
   if (patch.storeOpen !== undefined) current.storeOpen = patch.storeOpen;
   if (patch.storeClosedMessage !== undefined) current.storeClosedMessage = patch.storeClosedMessage;
-  write(current);
+  await write(current);
   return { ok: true, settings: current };
 }
 

@@ -8,3 +8,6 @@ data/*.db-wal
 
 # Production SQLite database - never commit/overwrite
 data/meatpe.db*
+
+# App-level JSON backups (contain customer data — never commit)
+data/backups/
