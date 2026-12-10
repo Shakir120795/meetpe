@@ -94,6 +94,7 @@ class MSG91Provider extends IAuthProvider {
         'https://api.msg91.com/api/v5/widget/sendOtp',
         {
           widgetId: this.widgetId,
+          tokenAuth: this.widgetToken,
           identifier: `91${cleanPhone}`
         },
         {
@@ -161,6 +162,7 @@ class MSG91Provider extends IAuthProvider {
         'https://api.msg91.com/api/v5/widget/verifyOtp',
         {
           widgetId: this.widgetId,
+          tokenAuth: this.widgetToken,
           reqId,
           otp: String(otp)
         },
