@@ -229,6 +229,42 @@ class MSG91Provider extends IAuthProvider {
     }
   }
 
+  // Verify the JWT access-token the browser widget returns after a
+  // successful OTP verify. MSG91 replies with the verified mobile.
+  async verifyAccessToken(accessToken) {
+    try {
+      if (!accessToken || typeof accessToken !== 'string') {
+        return { ok: false, error: 'Invalid OTP session. Please request a new OTP.' };
+      }
+      const response = await axios.post(
+        'https://api.msg91.com/api/v5/widget/verifyAccessToken',
+        { 'access-token': accessToken },
+        {
+          headers: {
+            authkey: this.authKey,
+            'Content-Type': 'application/json',
+            Accept: 'application/json'
+          },
+          timeout: 10000
+        }
+      );
+      const data = response.data || {};
+      if (data.type !== 'success') {
+        console.warn('[MSG91] verifyAccessToken failed:', JSON.stringify(data).slice(0, 300));
+        return { ok: false, error: 'OTP verification failed. Please try again.' };
+      }
+      const phone = String(data.message || '').replace(/\D/g, '').slice(-10);
+      if (phone.length !== 10) {
+        return { ok: false, error: 'OTP verification failed. Please try again.' };
+      }
+      return { ok: true, phone };
+    } catch (error) {
+      console.error('[MSG91] verifyAccessToken error:', error.message);
+      if (error.response) console.error('Response:', JSON.stringify(error.response.data).slice(0, 300));
+      return { ok: false, error: 'OTP verification failed. Please try again.' };
+    }
+  }
+
   async currentUser() { return null; }
   async logout() { return; }
   getName() { return 'MSG91'; }

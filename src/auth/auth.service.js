@@ -120,6 +120,13 @@ class AuthService {
    * Get current authenticated user
    * @returns {Promise<{phone: string, uid: string} | null>}
    */
+  async verifyAccessToken(accessToken) {
+    if (!this.provider.verifyAccessToken) {
+      return { ok: false, error: 'OTP verification failed. Please try again.' };
+    }
+    return this.provider.verifyAccessToken(accessToken);
+  }
+
   async currentUser() {
     try {
       return await this.provider.currentUser();

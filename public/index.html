@@ -5852,6 +5852,21 @@ function selectOTPMethod(method) {
   resendOTP();
 }
 
+// MSG91 methods expose hone me kuch der lagti hai — turant check
+// karne par pehla click server fallback par gir jata tha (jo fail
+// hota hai). School-proven: sendOtp milne tak ruko.
+function waitForMsg91Widget(method) {
+  return new Promise((resolve) => {
+    let tries = 0;
+    const wait = () => {
+      if (typeof window[method] === 'function') return resolve(true);
+      if (++tries > 50) return resolve(false);
+      setTimeout(wait, 100);
+    };
+    wait();
+  });
+}
+
 // Step 1: Send OTP - Using MSG91 Widget (client-side)
 async function sendOTP() {
   const phone = document.getElementById('phoneInput').value.replace(/\D/g,'');
@@ -5866,6 +5881,7 @@ async function sendOTP() {
   btn.textContent = 'Sending OTP...';
 
   try {
+    await waitForMsg91Widget('sendOtp');
     // Use MSG91 Widget client-side API
     if (window.sendOtp) {
       // MSG91 Widget is loaded - use it directly
@@ -5940,6 +5956,7 @@ async function verifyOTP() {
   btn.textContent = 'Verifying...';
 
   try {
+    await waitForMsg91Widget('verifyOtp');
     // Use MSG91 Widget verify if available
     if (window.verifyOtp) {
       window.verifyOtp(
@@ -5955,7 +5972,7 @@ async function verifyOTP() {
               otp,
               referralCode: referralCode || null,
               sessionInfo: SESSION_INFO,
-              widgetVerified: true
+              accessToken: (data && (data.message || data.token || data['access-token'])) || null
             })
           });
           const authData = await res.json();
@@ -6041,12 +6058,29 @@ async function resendOTP() {
   btn.textContent = 'Sending...';
 
   try {
+    // Resend bhi widget se hi — server wala raasta band hai
+    await waitForMsg91Widget('sendOtp');
+    if (window.sendOtp) {
+      window.sendOtp('91' + TEMP_PHONE,
+        (data) => {
+          SESSION_INFO = { reqId: data.reqId || data.data?.reqId || data.message || '', phone: TEMP_PHONE };
+          showToast('✅ OTP sent on WhatsApp', 'success');
+          startResendTimer();
+        },
+        (error) => {
+          const errMsg = typeof error === 'string' ? error : (error?.message || 'Failed to resend OTP');
+          showToast(errMsg, 'error');
+          btn.disabled = false;
+          btn.textContent = 'Resend OTP';
+        });
+      return;
+    }
     const res = await fetch('/api/auth/send-otp', {
-      method:'POST', 
+      method:'POST',
       headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ phone: TEMP_PHONE, otpMethod: OTP_METHOD })
     });
-    
+
     const data = await res.json();
     
     if (data.ok) {

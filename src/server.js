@@ -1737,22 +1737,28 @@ app.post('/api/auth/send-otp', otpLimiter, async (req, res) => {
 // ===== Verify OTP endpoint =====
 app.post('/api/auth/verify-otp', async (req, res) => {
   try {
-    const { phone, otp, referralCode, sessionInfo } = req.body || {};
-    const cleanPhone = String(phone || '').replace(/\D/g, '');
-    
-    console.log(`📞 [VERIFY-OTP] Request for phone: ${cleanPhone}, otp: ${otp}`);
-    
+    const { phone, otp, referralCode, sessionInfo, accessToken } = req.body || {};
+    let cleanPhone = String(phone || '').replace(/\D/g, '').slice(-10);
+
     if (cleanPhone.length !== 10) {
       return res.status(400).json({ ok: false, error: 'Invalid phone number' });
     }
-    
-    if (!otp || otp.length !== 6) {
-      return res.status(400).json({ ok: false, error: 'Invalid OTP' });
+
+    // Browser-widget flow (school-proven): widget verifies the OTP and
+    // returns a JWT access-token; we confirm it with MSG91 server-side
+    // and only trust the mobile MSG91 reports. Fallback: server verify.
+    let result;
+    if (accessToken) {
+      result = await authService.verifyAccessToken(accessToken);
+      if (result.ok && result.phone !== cleanPhone) {
+        return res.status(400).json({ ok: false, error: 'Phone number mismatch. Please try again.' });
+      }
+    } else {
+      if (!otp || String(otp).length !== 6) {
+        return res.status(400).json({ ok: false, error: 'Invalid OTP' });
+      }
+      result = await authService.verifyOTP(cleanPhone, otp, sessionInfo);
     }
-    
-    // Always verify via auth service — never trust client-side widgetVerified flag
-    console.log(`🔐 [VERIFY-OTP] Calling authService.verifyOTP...`);
-    const result = await authService.verifyOTP(cleanPhone, otp, sessionInfo);
     console.log(`🔐 [VERIFY-OTP] Result:`, result);
     
     if (!result.ok) {
