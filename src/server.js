@@ -58,7 +58,7 @@ app.use(helmet({
       scriptSrcAttr: ["'unsafe-inline'"], // Allow inline event handlers (onclick, onload, etc.)
       styleSrc: ["'self'", "'unsafe-inline'", "https://unpkg.com", "https://cdn.jsdelivr.net"], // Leaflet styles + inline styles
       imgSrc: ["'self'", "data:", "https:", "blob:"], // Allow images from various sources
-      connectSrc: ["'self'", "https://api.cashfree.com", "https://unpkg.com", "https://verify.msg91.com", "https://api.msg91.com"], // API connections + CDNs
+      connectSrc: ["'self'", "https://api.cashfree.com", "https://unpkg.com", "https://verify.msg91.com", "https://api.msg91.com", "https://control.msg91.com", "https://msg91backup.phone91.com"], // API connections + CDNs
       fontSrc: ["'self'", "data:"],
       objectSrc: ["'none'"],
       mediaSrc: ["'self'"],
